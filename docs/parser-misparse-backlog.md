@@ -3,8 +3,8 @@
 Consolidated from 50 per-batch clustering passes over the whole card database. Synonymous per-batch clusters were merged into canonical root causes, their card lists unioned and deduped, and ranked by total card appearances (largest first).
 
 - **Canonical root causes:** 29
-- **Distinct cards implicated:** 4443
-- **Total card appearances across root causes:** 4476 (a card may appear under more than one root cause when it exhibits multiple distinct misparses)
+- **Distinct cards implicated:** 4438
+- **Total card appearances across root causes:** 4471 (a card may appear under more than one root cause when it exhibits multiple distinct misparses)
 
 > **Staleness warning.** This list is pruned one card at a time and has not been
 > regenerated from current parser state. A measurement at `bd1f78ed0` (#8907)
@@ -69,7 +69,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 | 11 | Replacement / prevention / 'instead' effect mis-modeled | 150 | add-replacement-effect: route 'would … instead' into replacements[]; preserve damage_source/target filters |
 | 12 | Modal 'choose one/N' parsed as independent abilities | 131 | oracle.rs modal dispatch — detect 'Choose one —' header, wrap modes in Effect::ChooseOneOf |
 | 13 | State/game-state condition → StaticCondition::Unrecognized | 124 | oracle_nom/condition.rs parse_inner_condition — add typed variant for the predicate class |
-| 14 | Granted/quoted ability or continuous modification dropped | 92 | oracle_static.rs continuous-modification extraction — emit all conjuncts incl. GrantAbility/GrantKeyword |
+| 14 | Granted/quoted ability or continuous modification dropped | 91 | oracle_static.rs continuous-modification extraction — emit all conjuncts incl. GrantAbility/GrantKeyword |
 | 15 | Multi-target / 'up to N' optionality or count dropped | 77 | parser/oracle_effect/lower.rs `apply_optional_target_fixup` + `imperative.rs` Attach host capture — preserve MultiTargetSpec / optional_targeting; lift the detector exclusions (DealDamage, Transform, Any-target, Token, Counter, MoveCounters, BecomeCopy, CopySpell) as each resolver grows a declined-target no-op |
 | 16 | Keyword payload / multiplicity / mis-tokenization | 80 | game/keywords.rs + oracle keyword parsing — use typed discriminants and guard ability-word labels |
 | 17 | Copy 'except' / additional-modification clause dropped | 79 | oracle parser copy handling — populate BecomeCopy/CopyTokenOf additional_modifications from the except-list (CR 707.2) |
@@ -78,7 +78,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 | 19 | Perpetual (Alchemy) duration mis-mapped to UntilEndOfTurn | 55 | oracle_nom/duration.rs — add Perpetual duration combinator branch |
 | 21 | Token entry flags / keyword / attachment clause dropped | 50 | oracle parser token-description handling — preserve attacking/tapped flags, keyword grants, attach target |
 | 23 | Effect modeled with structurally wrong variant / ability class | 49 | add-engine-effect: select the correct Effect/ability variant for the clause class |
-| 24 | Variable X / where-X count unbound (sentinel or unresolved Variable) | 34 | oracle_cost.rs / oracle_quantity.rs — allow QuantityExpr in count fields and bind trailing 'where X is' clauses |
+| 24 | Variable X / where-X count unbound (sentinel or unresolved Variable) | 30 | oracle_cost.rs / oracle_quantity.rs — allow QuantityExpr in count fields and bind trailing 'where X is' clauses |
 | 25 | Wrong / dropped effect duration | 19 | oracle_nom/duration.rs — add until-event / two-turn / permanent duration variants |
 | 26 | Delayed / future-phase trigger flattened to immediate effect | 19 | add-trigger: wrap future-phase effects in CreateDelayedTrigger |
 | 27 | Cross-target group / shared-quality constraint dropped | 12 | oracle_target.rs multi_target — add SameController/SameZone/DistinctNames/Parity constraints |
@@ -86,7 +86,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 | 30 | Token/named-card name corrupted by normalization or overrun | 7 | oracle_util.rs SELF_REF normalization + Named-filter parsing — guard literal 'named X' spans |
 | 31 | Other / uncategorized misparse | 4 | manual triage |
 
-> The top **5** root causes cover 2362/4476 ≈ 52.8% of all misparse appearances; the top 10 cover 3333/4476 ≈ 74.5%. Fix these first. Row order is the original ranking; counts have since shifted as cards were fixed.
+> The top **5** root causes cover 2362/4471 ≈ 52.8% of all misparse appearances; the top 10 cover 3333/4471 ≈ 74.5%. Fix these first. Row order is the original ranking; counts have since shifted as cards were fixed.
 
 ## Full card lists per root cause
 
@@ -3987,7 +3987,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 14. Granted/quoted ability or continuous modification dropped  (92 cards)
+### 14. Granted/quoted ability or continuous modification dropped  (91 cards)
 
 **Signature.** A static-grant modification list omits a granted activated/triggered ability, keyword, color, subtype, or P/T conjunct that the Oracle conjoins ('is a … with "<ability>"', 'and has flying').
 
@@ -4020,7 +4020,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Fistful of Force
 - Flare of Fortitude
 - Fog on the Barrow-Downs
-- Frodo, Sauron's Bane
 - Frozen in Ice
 - Galvanic Alchemist
 - Gibbering Hyenas
@@ -4582,7 +4581,6 @@ are outside the detector's class.
 - Safe Passage
 - Scorching Winds
 - Self-Destruct
-- Semester's End
 - Sephiroth, Fabled SOLDIER
 - Serene Sunset
 - Seton's Desire
@@ -4726,7 +4724,7 @@ are outside the detector's class.
 
 </details>
 
-### 24. Variable X / where-X count unbound (sentinel or unresolved Variable)  (34 cards)
+### 24. Variable X / where-X count unbound (sentinel or unresolved Variable)  (30 cards)
 
 **Signature.** X-derived cost/count emitted as a u32::MAX sentinel, Fixed, or raw-string Variable with no 'where X is' binding; the X linkage is severed.
 
@@ -4738,7 +4736,6 @@ are outside the detector's class.
 - Arcbound Javelineer
 - Arcbound Wanderer
 - Baru, Fist of Krosa
-- Belisarius Cawl
 - Brain in a Jar
 - Cabal Shrine
 - Firecat Blitz
@@ -4750,12 +4747,10 @@ are outside the detector's class.
 - Invade the City
 - Isildur's Fateful Strike
 - Mephit's Enthusiasm
-- Merchant's Dockhand
 - Mind Burst
 - Mind Warp
 - Minthara, Merciless Soul
 - Mutated Cultist
-- Necron Overlord
 - Night Dealings
 - Petalmane Baku
 - Quillmane Baku
@@ -4763,7 +4758,6 @@ are outside the detector's class.
 - Sand Silos
 - Save Life
 - Scourge of Fleets
-- Secluded Starforge
 - Spontaneous Combustion
 - Springjack Pasture
 - Stormbind
