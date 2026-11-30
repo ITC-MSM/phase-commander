@@ -17500,6 +17500,7 @@ fn latched_property_kind(
         | FilterProp::HasAttachment { .. }
         | FilterProp::HasAnyAttachmentOf { .. }
         | FilterProp::Unpaired
+        | FilterProp::OtherThanEarlierTargets
         | FilterProp::OtherThanTriggerObject
         | FilterProp::ManaSymbolCount { .. }
         | FilterProp::MostPrevalentCreatureTypeIn { .. }
@@ -19377,6 +19378,9 @@ fn quantity_ref_binding_diverges(qty: &QuantityRef, reader: BindingReader) -> bo
                 },
                 // CR 400.7: the source object, which both readers carry.
                 CastManaObjectScope::SelfObject => false,
+                // CR 602.2b: the payment record rides on the activation itself,
+                // which neither reader carries.
+                CastManaObjectScope::ResolvingActivation => true,
                 // CR 603.2: the spell named by the matched event.
                 CastManaObjectScope::TriggeringSpell => match reader {
                     // Resolved from the matched event itself.
@@ -20157,6 +20161,7 @@ fn filter_prop_binding_diverges(prop: &FilterProp, reader: BindingReader) -> boo
         | FilterProp::Modified
         | FilterProp::IsSaddled
         | FilterProp::Unpaired
+        | FilterProp::OtherThanEarlierTargets
         | FilterProp::EnchantedBy
         | FilterProp::EquippedBy
         | FilterProp::ToughnessGTPower
@@ -33182,6 +33187,7 @@ pub mod tests {
                 tapped: false,
                 is_suspected: false,
                 was_prepared: false,
+                ring_bearer_of: None,
                 attachments: Vec::new(),
                 produceable_mana_types: Vec::new(),
                 intensity: 0,
@@ -41786,6 +41792,7 @@ pub mod tests {
                 source_id: skyclave,
                 exiled_id: exiled,
                 kind: crate::types::game_state::ExileLinkKind::TrackedBySource,
+                supplier: None,
             });
         }
 
@@ -45831,7 +45838,7 @@ pub mod tests {
             alt_ability_cost: None,
             constraint: None,
             duration: None,
-            driver: crate::types::ability::CastFromZoneDriver::LingeringPermission,
+            driver: crate::types::ability::CastFromZoneDriver::PER_OBJECT_LINGERING,
             mana_spend_permission: None,
             additional_cost: None,
             cast_cost_modifier: None,
@@ -45865,7 +45872,7 @@ pub mod tests {
             alt_ability_cost: None,
             constraint: None,
             duration: None,
-            driver: crate::types::ability::CastFromZoneDriver::LingeringPermission,
+            driver: crate::types::ability::CastFromZoneDriver::PER_OBJECT_LINGERING,
             mana_spend_permission: None,
             additional_cost: None,
             cast_cost_modifier: None,
