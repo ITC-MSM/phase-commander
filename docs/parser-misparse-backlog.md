@@ -3,8 +3,8 @@
 Consolidated from 50 per-batch clustering passes over the whole card database. Synonymous per-batch clusters were merged into canonical root causes, their card lists unioned and deduped, and ranked by total card appearances (largest first).
 
 - **Canonical root causes:** 29
-- **Distinct cards implicated:** 4405
-- **Total card appearances across root causes:** 4437 (a card may appear under more than one root cause when it exhibits multiple distinct misparses)
+- **Distinct cards implicated:** 4398
+- **Total card appearances across root causes:** 4430 (a card may appear under more than one root cause when it exhibits multiple distinct misparses)
 
 > **Staleness warning.** This list is pruned one card at a time and has not been
 > regenerated from current parser state. A measurement at `bd1f78ed0` (#8907)
@@ -21,6 +21,10 @@ Consolidated from 50 per-batch clustering passes over the whole card database. S
 This is the prioritized "fix N root causes → unlock M cards" backlog: the top handful of root causes account for the majority of broken cards.
 
 Cards listed in `crates/phase-ast/data/confirmed-misparses.toml` are held unsupported in coverage until their fix lands; fixing one means deleting its row there and regenerating card data (and the committed test fixture only when its copy of that face carries the `confirmed_misparse` marker).
+
+## Deferred Treasure type replacement
+
+- Kitesail Larcenist's continuous rider adds Artifact and Treasure to the chosen permanents. Its ruling requires replacing their card types and subtypes with Artifact and Treasure while preserving supertypes.
 
 ## Regression coverage boundaries
 
@@ -52,19 +56,34 @@ Saw in Half's Metamorph copies each offer their own copy choice before Moonlight
 Mycoloth copies can resolve Devour before redirection; Moonlight-first skips Devour.
 Devour counters belong only to that entrant's event, never the next copy's batch seed.
 
+The per-player target announcement covers the initial instruction of Demonic Junker,
+The Curse of Fenric chapter I, Unexplained Absence, and Vault 13 chapter I.
+Their other instructions still have separate gaps:
+
+- Demonic Junker’s condition needs to identify a creature the triggered ability's controller controlled when this instruction destroyed it.
+- The Curse of Fenric must create each Mutant token for the former controller of the corresponding destroyed creature.
+- Unexplained Absence’s per-permanent cloak clause remains unrecognized.
+- Vault 13: Dweller’s Journey chapter III needs to return exactly two cards exiled with the Saga
+  and put the remaining exiled cards on the bottom of their owners’ libraries. The current parse
+  loses the count and bottom placement and reads the wrong tracked set for the remainder.
+
+The Gaming Explainer’s −3 remains unsupported. Its legacy parse drops the
+“without reminder text” target restriction, so the clause is excluded from
+per-player target announcement.
+
 ## Ranked root causes
 
 | # | Root cause | # cards | Fix hint (where it likely lives) |
 |---|------------|--------:|----------------------------------|
-| 1 | Relative-clause / filter restriction on target dropped | 708 | oracle_target.rs / game/filter.rs — extend TargetFilter property extraction for trailing relative clauses |
-| 2 | Dropped intervening-if / gating condition (condition: null) | 563 | oracle_nom/condition.rs parse_inner_condition — trigger/static parsers must delegate condition extraction here |
-| 3 | Anaphor bound to wrong referent | 392 | oracle_quantity.rs context-ref resolution + game/ability_utils.rs forward_result wiring |
+| 1 | Relative-clause / filter restriction on target dropped | 707 | oracle_target.rs / game/filter.rs — extend TargetFilter property extraction for trailing relative clauses |
+| 2 | Dropped intervening-if / gating condition (condition: null) | 562 | oracle_nom/condition.rs parse_inner_condition — trigger/static parsers must delegate condition extraction here |
+| 3 | Anaphor bound to wrong referent | 391 | oracle_quantity.rs context-ref resolution + game/ability_utils.rs forward_result wiring |
 | 4 | Conjoined / chained second effect clause dropped | 374 | oracle.rs effect-chain composition — split on 'and'/'then'/sentence boundaries and build sub_ability chain |
-| 5 | Dropped 'for each' / dynamic count collapsed to Fixed | 315 | oracle_quantity.rs parse_for_each_clause / parse_quantity_ref — thread ForEach/ObjectCount into the effect count field |
+| 5 | Dropped 'for each' / dynamic count collapsed to Fixed | 313 | oracle_quantity.rs parse_for_each_clause / parse_quantity_ref — thread ForEach/ObjectCount into the effect count field |
 | 6 | Disjunctive (or-list) collapsed to first branch | 221 | oracle_nom/filter.rs + oracle_target.rs — build TargetFilter::Or across all alt() branches |
 | 7 | Wrong / dropped zone parameters on zone-change effect | 202 | game/zones.rs + oracle parser zone routing — derive correct origin/destination/owner from Oracle |
-| 8 | Additional / alternative casting cost dropped | 205 | oracle_cost.rs — parse additional/alternative cost clauses into Spell.cost / AdditionalCost |
-| 9 | Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed) | 175 | oracle parser ControllerRef binding — resolve scoped/defending/iterated player refs instead of defaulting to You |
+| 8 | Additional / alternative casting cost dropped | 204 | oracle_cost.rs — parse additional/alternative cost clauses into Spell.cost / AdditionalCost |
+| 9 | Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed) | 174 | oracle parser ControllerRef binding — resolve scoped/defending/iterated player refs instead of defaulting to You |
 | 10 | Trigger event/mode unrecognized → Unknown | 162 | oracle_trigger.rs — add typed TriggerMode variants for the unrecognized event classes |
 | 11 | Replacement / prevention / 'instead' effect mis-modeled | 150 | add-replacement-effect: route 'would … instead' into replacements[]; preserve damage_source/target filters |
 | 12 | Modal 'choose one/N' parsed as independent abilities | 131 | oracle.rs modal dispatch — detect 'Choose one —' header, wrap modes in Effect::ChooseOneOf |
@@ -86,11 +105,11 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 | 30 | Token/named-card name corrupted by normalization or overrun | 7 | oracle_util.rs SELF_REF normalization + Named-filter parsing — guard literal 'named X' spans |
 | 31 | Other / uncategorized misparse | 4 | manual triage |
 
-> The top **5** root causes cover 2348/4437 ≈ 52.9% of all misparse appearances; the top 10 cover 3313/4437 ≈ 74.7%. Fix these first. Row order is the original ranking; counts have since shifted as cards were fixed.
+> The top **5** root causes cover 2343/4430 ≈ 52.9% of all misparse appearances; the top 10 cover 3306/4430 ≈ 74.6%. Fix these first. Row order is the original ranking; counts have since shifted as cards were fixed.
 
 ## Full card lists per root cause
 
-### 1. Relative-clause / filter restriction on target dropped  (708 cards)
+### 1. Relative-clause / filter restriction on target dropped  (707 cards)
 
 **Signature.** TargetFilter/affected emitted with empty or missing properties; a trailing restrictive clause (type, subtype, color, mana value, zone, combat/temporal/control predicate, exclusion) is silently dropped, over-broadening the filter.
 
@@ -729,7 +748,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Turn to Slag
 - Twisted Riddlekeeper
 - Tzaangor Shaman
-- Ulalek, Fused Atrocity
 - Ultimecia, Time Sorceress
 - Uncage the Menagerie
 - Uncle Istvan
@@ -809,7 +827,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 2. Dropped intervening-if / gating condition (condition: null)  (563 cards)
+### 2. Dropped intervening-if / gating condition (condition: null)  (562 cards)
 
 **Signature.** Trigger/static/replacement/spell condition left null though Oracle has an 'if/while/as long as/unless' game-state gate; the effect resolves unconditionally (CR 603.4 / 608.2c).
 
@@ -898,7 +916,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Clockwork Servant
 - Clowning Around
 - Codespell Cleric
-- Colfenor's Urn
 - Collectigull
 - Command Mine
 - Command Power Plant
@@ -1381,7 +1398,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 3. Anaphor bound to wrong referent  (392 cards)
+### 3. Anaphor bound to wrong referent  (391 cards)
 
 **Signature.** A pronoun/demonstrative ('it', 'that creature/player', 'them', 'they') resolves to the wrong slot (Self/Source/Controller/Any/ParentTarget) instead of the bound parent target, forwarded result, or triggering player (CR 608.2k). Includes the runtime half of the same defect class, where the referent slot is bound correctly but resolves to a STALE prior answer.
 
@@ -1739,7 +1756,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - The Dogronmaster
 - The Hive
 - Thelonite Druid
-- Thorin, Mountain-king
 - Thryx, the Sudden Storm
 - Toluz, Clever Conductor
 - Tomik, Wielder of Law
@@ -2167,7 +2183,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 5. Dropped 'for each' / dynamic count collapsed to Fixed  (315 cards)
+### 5. Dropped 'for each' / dynamic count collapsed to Fixed  (313 cards)
 
 **Signature.** Effect quantity (count/amount/P-T) parses as Fixed(1)/constant instead of a dynamic QuantityExpr::Ref over a 'for each X' / 'that many' / 'equal to' clause; the multiplier is dropped.
 
@@ -2416,7 +2432,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Rowan's Grim Search
 - Rushed Rebirth
 - Sage of Hours
-- Sage's Reverie
 - Sasaya's Essence
 - Say Its Name
 - Search for Glory
@@ -2459,7 +2474,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Tormented Thoughts
 - Treva, the Renewer
 - Ulasht, the Hate Seed
-- Umbris, Fear Manifest
 - Undead Sprinter
 - Unlucky Cabbage Merchant
 - Ursine Monstrosity
@@ -2940,7 +2954,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 8. Additional / alternative casting cost dropped  (205 cards)
+### 8. Additional / alternative casting cost dropped  (204 cards)
 
 **Signature.** Spell ability cost is null; an 'As an additional cost' / 'rather than pay its mana cost' / pitch / disjunctive cost clause is not parsed onto the ability.
 
@@ -3082,7 +3096,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Outbreak
 - Patrician's Scorn
 - Phyrexian Purge
-- Plumb the Forbidden
 - Plunderer's Prize
 - Powerstone Fracture
 - Processor Assault
@@ -3156,7 +3169,7 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 
 </details>
 
-### 9. Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed)  (175 cards)
+### 9. Wrong player/controller scope (You where Opponent/Scoped/Target/Defending needed)  (174 cards)
 
 **Signature.** Effect recipient / filter controller / chooser uses You/Controller where Opponent/TargetPlayer/ScopedPlayer/DefendingPlayer is required, or per-player fan-out is dropped.
 
@@ -3256,7 +3269,6 @@ Devour counters belong only to that entrant's event, never the next copy's batch
 - Lembas
 - Liliana's Indignation
 - Liliana's Triumph
-- Lobelia, Defender of Bag End
 - Lord of Tresserhorn
 - Lozhan, Dragons' Legacy
 - Lyla, Holographic Assistant

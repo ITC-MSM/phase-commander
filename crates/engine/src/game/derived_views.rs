@@ -47,9 +47,9 @@ use crate::types::display_only::{CanonicalDigest, DisplayOnly};
 use crate::types::events::GameEvent;
 use crate::types::format::{GameFormat, TurnStructure};
 use crate::types::game_state::{
-    CastingVariant, CombatDamageSplit, CombatDamageSubStep, GameState, PendingManaAbility,
-    StackEntry, StackEntryKind, StackPaidSnapshot, SyntheticTriggerProvenance, TriggerSourceRead,
-    WaitingFor,
+    CastingVariant, CombatDamageSplit, CombatDamageSubStep, DepartedStackSpell, GameState,
+    MemberOrderPurpose, PendingManaAbility, StackEntry, StackEntryKind, StackPaidSnapshot,
+    SyntheticTriggerProvenance, TriggerSourceRead, WaitingFor,
 };
 use crate::types::identifiers::ObjectId;
 use crate::types::interaction::InteractionId;
@@ -143,6 +143,14 @@ pub struct StackEntryDisplay {
     /// renders one engine-provided value and never picks between two.
     #[serde(default)]
     pub controller: PlayerId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepartedCopyOrderDisplay {
+    pub source_name: String,
+    pub kind_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ability_description: Option<String>,
 }
 
 /// Presentation-only discriminant for the ability template `kind_label` names,
@@ -728,6 +736,9 @@ pub struct UnblockedAttackPreview {
 /// otherwise have to compute game logic (a CLAUDE.md violation).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedViews {
+    /// Library pile keys for spells whose announcement starts before the card moves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stack_library_pile_seats: BTreeMap<ObjectId, PlayerId>,
     /// Chooser-private ranking for an unrestricted creature-type prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_choice_suggestions: Vec<String>,
@@ -918,6 +929,10 @@ pub struct DerivedViews {
     /// paid cast facts, and public trigger context. Empty when the stack is empty.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub stack_entry_details: HashMap<ObjectId, StackEntryDisplay>,
+
+    /// Display rows for offered copy-order spells that have left the stack.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub departed_copy_order_details: HashMap<ObjectId, DepartedCopyOrderDisplay>,
 
     /// CR 701.20a: the cards each stack entry keeps revealed ("If revealing a
     /// card causes a triggered ability to trigger, the card remains revealed
@@ -1194,6 +1209,16 @@ pub struct DerivedViews {
     /// `WaitingFor::AssignCombatDamage` prompt, including zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combat_damage_normal_total: Option<u32>,
+
+    /// CR 102.3 + CR 805.1: teammate membership per seat — the other seats on
+    /// the seat's side of the team grouping (`topology::sides`), in side
+    /// order. Departed seats stay listed (sides are stable across
+    /// elimination); Eliminated display stays owned by existing `eliminated`
+    /// styling. Seats with no mates are omitted, so formats without teams
+    /// omit the field entirely. Computed for every snapshot,
+    /// viewer-independent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub teammates: BTreeMap<PlayerId, Vec<PlayerId>>,
 }
 
 /// Serialize-only wrapper. The wire shape is
@@ -1252,9 +1277,11 @@ fn client_state_wire_value(state: &GameState) -> serde_json::Result<serde_json::
     root.remove("next_delayed_trigger_instance");
     root.remove("next_resolution_cast_offer_id");
     root.remove("next_damage_delivery_owner_id");
+    root.remove("next_attach_operation_id");
     root.remove("pending_trigger_firing");
     root.remove("stack_trigger_firings");
     root.remove("resolving_trigger_firing");
+    root.remove("resolving_stack_metadata");
     root.remove("resolved_rules_journal");
     root.remove("stack_resolution_session");
     // CR 605.4a + CR 117.3c: Defense in depth. Both are trusted persistence
@@ -1877,6 +1904,7 @@ pub fn derive_views(state: &GameState, viewer: Option<PlayerId>) -> DerivedViews
             } => Some(normal_assignment_total(*total_damage, blockers, *trample)),
             _ => None,
         },
+        teammates: teammate_seats(state),
         ..DerivedViews::default()
     };
 
@@ -2506,6 +2534,8 @@ pub fn derive_filtered_views(
     viewer: Option<PlayerId>,
 ) -> DerivedViews {
     let mut views = derive_views(filtered_state, viewer);
+    views.departed_copy_order_details =
+        departed_copy_order_details(authoritative_state, filtered_state, viewer);
     // CR 400.2: deck composition includes hidden library and hand information.
     // Derive only from authority, and disclose only to the prompt owner while
     // they submit their own choice. CR 723.4: under turn control, information
@@ -2545,6 +2575,41 @@ pub fn derive_filtered_views(
     views.scry_prompt_id = viewer.and_then(|viewer| {
         crate::game::interaction::scry_prompt_id_for_viewer(authoritative_state, viewer)
     });
+    if filtered_state
+        .players
+        .iter()
+        .any(|seat| seat.sleeve.get().is_some())
+        && filtered_state.shared_zone_holder(Zone::Library).is_none()
+    {
+        views.stack_library_pile_seats = filtered_state
+            .stack
+            .iter()
+            .filter(|entry| matches!(entry.kind, StackEntryKind::Spell { .. }))
+            .filter_map(|entry| {
+                let object = filtered_state.objects.get(&entry.id)?;
+                let seat = if object.zone == Zone::Library && object.display_visible_to_viewer {
+                    filtered_state.zone_storage_seat(Zone::Library, object.owner)
+                } else if object.zone == Zone::Stack && object.cast_from_zone == Some(Zone::Library)
+                {
+                    // A cast can rebind ownership on arrival. Read the
+                    // actual departure pile from the move's provenance.
+                    let record = authoritative_state
+                        .zone_changes_this_turn
+                        .iter()
+                        .rev()
+                        .find(|record| {
+                            record.object_id == entry.id && record.to_zone == Zone::Stack
+                        })?;
+                    authoritative_state
+                        .library_knowledge_stamp_for_zone_change(record, true)?
+                        .library_owner
+                } else {
+                    return None;
+                };
+                Some((entry.id, seat))
+            })
+            .collect();
+    }
     views.waiting_for_identity = delivered_prompt_identity(filtered_state).ok();
     views.state_revision = Some(authoritative_state.state_revision);
     views.debug_library_cards = debug_library_cards(authoritative_state, viewer);
@@ -2781,6 +2846,29 @@ fn shared_piles(state: &GameState) -> Option<SharedPilesView> {
         graveyard: state.shared_zone_holder(Zone::Graveyard),
     };
     (view.library.is_some() || view.graveyard.is_some()).then_some(view)
+}
+
+/// CR 102.3 + CR 805.1: per-seat teammate lists from the team grouping.
+/// Iterates `topology::sides` directly — NOT `team_members`, which is
+/// living-only and would drop departed seats — emitting each side's mates
+/// minus the seat itself, in side order. Empty lists are omitted so
+/// individual formats carry no entries.
+fn teammate_seats(state: &GameState) -> BTreeMap<PlayerId, Vec<PlayerId>> {
+    let mut teammates = BTreeMap::new();
+    for side in crate::game::topology::sides(state) {
+        for &seat in &side.seats {
+            let mates: Vec<PlayerId> = side
+                .seats
+                .iter()
+                .copied()
+                .filter(|&mate| mate != seat)
+                .collect();
+            if !mates.is_empty() {
+                teammates.insert(seat, mates);
+            }
+        }
+    }
+    teammates
 }
 
 fn debug_library_cards(state: &GameState, viewer: Option<PlayerId>) -> Vec<DebugLibraryCardView> {
@@ -3313,6 +3401,75 @@ fn restriction_affected_players(
         // restriction never carries an unresolved `DefendingPlayer` scope here.
         RestrictionPlayerScope::DefendingPlayer => Vec::new(),
     }
+}
+
+fn departed_copy_order_details(
+    authoritative: &GameState,
+    filtered: &GameState,
+    viewer: Option<PlayerId>,
+) -> HashMap<ObjectId, DepartedCopyOrderDisplay> {
+    use crate::game::visibility::{
+        identity_projection_for_unseated_viewer, identity_projection_for_viewer,
+        IdentityProjection, HIDDEN_CARD_NAME,
+    };
+
+    let WaitingFor::MemberOrderChoice {
+        purpose: MemberOrderPurpose::SpellCopies,
+        choices,
+        ..
+    } = &filtered.waiting_for
+    else {
+        return HashMap::new();
+    };
+    let Some(frame) = authoritative.active_repeat_for() else {
+        return HashMap::new();
+    };
+    let snapshots: Vec<_> = choices
+        .iter()
+        .filter(|id| !authoritative.stack.iter().any(|entry| entry.id == **id))
+        .filter_map(|&id| DepartedStackSpell::find_source(&frame.spell_copy_sources, id))
+        .collect();
+    if snapshots.is_empty() {
+        return HashMap::new();
+    }
+    let identity_projection = match viewer {
+        Some(viewer) => identity_projection_for_viewer(authoritative, viewer),
+        None => identity_projection_for_unseated_viewer(authoritative),
+    };
+    snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let id = snapshot.entry.id;
+            // CR 400.2 + CR 708.5: apply the viewer’s identity redaction to the
+            // snapshot as well. The filtered object covers staged-view redaction.
+            let identity_hidden = snapshot.object.face_down
+                || matches!(
+                    identity_projection.get(&id),
+                    Some(IdentityProjection::Hidden | IdentityProjection::FaceDownRedacted)
+                )
+                || filtered
+                    .objects
+                    .get(&id)
+                    .is_some_and(|object| object.name == HIDDEN_CARD_NAME);
+            let row = DepartedCopyOrderDisplay {
+                source_name: if identity_hidden {
+                    HIDDEN_CARD_NAME.to_owned()
+                } else {
+                    snapshot.object.name.clone()
+                },
+                kind_label: "Spell".to_owned(),
+                ability_description: if identity_hidden {
+                    None
+                } else {
+                    snapshot
+                        .entry
+                        .ability()
+                        .and_then(|ability| ability.description.clone())
+                },
+            };
+            (id, row)
+        })
+        .collect()
 }
 
 fn stack_entry_details(state: &GameState) -> HashMap<ObjectId, StackEntryDisplay> {
@@ -7292,6 +7449,7 @@ mod tests {
                 mana_value: 0,
                 controller: PlayerId(1),
                 owner: PlayerId(1),
+                library_pile_seat: Default::default(),
                 arrival: crate::types::game_state::ArrivalIdentity {
                     owner: PlayerId(1),
                     controller: PlayerId(1),
@@ -10933,6 +11091,7 @@ mod tests {
                 current_slot: 1,
                 selected_slots: vec![Some(TargetRef::Object(forest))],
                 current_legal_targets: vec![TargetRef::Object(bear)],
+                repair: None,
             },
         );
 
@@ -11047,6 +11206,7 @@ mod tests {
                 current_slot: 0,
                 selected_slots: Vec::new(),
                 current_legal_targets: vec![TargetRef::Object(bear)],
+                repair: None,
             },
         );
 
@@ -11058,6 +11218,155 @@ mod tests {
             "the declared set holds a Land and would classify Permanent; the narrowed offer the \
              client actually renders holds only the creature"
         );
+    }
+
+    #[test]
+    fn sleeves_change_recipient_payload_without_changing_rules_identity() {
+        use crate::types::display_only::rules_projection;
+        use crate::types::sleeve::{SleeveColor, SleevePattern, SleeveRef};
+
+        let state = GameState::new_two_player(42);
+        let mut dressed = state.clone();
+        dressed.players[0].set_setup_sleeve(Some(SleeveRef::Pattern {
+            pattern: SleevePattern::Panel,
+            color: SleeveColor::from_rgb(0x171e2a),
+        }));
+
+        assert_eq!(
+            rules_projection(&state).unwrap(),
+            rules_projection(&dressed).unwrap()
+        );
+        for viewer in [Some(P0), Some(P1), None] {
+            let wire =
+                |state| serde_json::to_value(ClientGameStateRef::wrap(state, viewer)).unwrap();
+            let plain = wire(&state);
+            let dressed = wire(&dressed);
+            assert_ne!(plain, dressed);
+            assert_eq!(dressed["state"]["players"][0]["sleeve"]["pattern"], "Panel");
+            assert_eq!(
+                plain["derived"]["waiting_for_identity"],
+                dressed["derived"]["waiting_for_identity"]
+            );
+        }
+    }
+
+    #[test]
+    fn sleeves_follow_owner_and_library_storage() {
+        use crate::game::scenario_db::GameScenarioDbExt;
+        use crate::types::sleeve::{SleeveColor, SleevePattern, SleeveRef};
+
+        let db = crate::test_support::shared_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.state.players[0].set_setup_sleeve(Some(SleeveRef::Pattern {
+            pattern: SleevePattern::Panel,
+            color: SleeveColor::from_rgb(0x171e2a),
+        }));
+        scenario.state.players[1].set_setup_sleeve(Some(SleeveRef::Pattern {
+            pattern: SleevePattern::Slash,
+            color: SleeveColor::from_rgb(0x763137),
+        }));
+        let creature = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, db);
+        scenario
+            .state
+            .objects
+            .get_mut(&creature)
+            .unwrap()
+            .controller = P1;
+        let copy = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, db);
+        let token = scenario.state.objects.get_mut(&copy).unwrap();
+        token.is_token = true;
+        token.controller = P1;
+        token.face_down = true;
+        let library_card = scenario.add_real_card(P0, "Walking Corpse", Zone::Library, db);
+
+        let wire =
+            serde_json::to_value(ClientGameStateRef::wrap(&scenario.state, Some(P1))).unwrap();
+        assert_eq!(wire["state"]["card_back_seats"][creature.0.to_string()], 0);
+        assert_eq!(wire["state"]["card_back_seats"][copy.0.to_string()], 0);
+        let opponent_wire =
+            serde_json::to_value(ClientGameStateRef::wrap(&scenario.state, Some(P0))).unwrap();
+        assert_eq!(
+            opponent_wire["state"]["card_back_seats"][copy.0.to_string()],
+            0
+        );
+        assert!(wire["state"]["card_back_seats"][library_card.0.to_string()].is_null());
+        assert_eq!(wire["state"]["players"][0]["sleeve"]["pattern"], "Panel");
+
+        let mut shared = GameScenario::new_with_format(FormatConfig::dandan(), 2, 42);
+        shared.state.players[0].sleeve = scenario.state.players[0].sleeve;
+        let card = shared.add_real_card(P0, "Dandân", Zone::Library, db);
+        let wire = serde_json::to_value(ClientGameStateRef::wrap(&shared.state, Some(P1))).unwrap();
+        assert_eq!(wire["derived"]["shared_piles"]["library"], 0);
+        assert!(wire["state"]["card_back_seats"][card.0.to_string()].is_null());
+    }
+
+    #[test]
+    fn library_move_events_expose_the_endpoint_pile_only_for_individual_libraries() {
+        use crate::game::scenario_db::GameScenarioDbExt;
+
+        let db = crate::test_support::shared_card_db();
+        for (mut scenario, expected_key) in [
+            (GameScenario::new(), Some(1)),
+            (
+                GameScenario::new_with_format(FormatConfig::dandan(), 2, 42),
+                None,
+            ),
+        ] {
+            let card = scenario.add_real_card(P1, "Grizzly Bears", Zone::Library, db);
+            for destination in [Zone::Graveyard, Zone::Library] {
+                let mut events = Vec::new();
+                crate::game::zones::move_to_zone(
+                    &mut scenario.state,
+                    card,
+                    destination,
+                    &mut events,
+                );
+                let event = events
+                    .iter()
+                    .find(|event| {
+                        matches!(event,
+                            GameEvent::ZoneChanged { object_id, .. } if *object_id == card
+                        )
+                    })
+                    .expect("move emits a zone-change event");
+                let wire = serde_json::to_value(event).unwrap();
+                assert_eq!(
+                    wire["data"]["record"]["library_pile_seat"].as_u64(),
+                    expected_key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn face_down_back_depends_on_public_owner_for_tokens_and_cards() {
+        use crate::game::scenario_db::GameScenarioDbExt;
+        use crate::types::sleeve::{SleeveColor, SleevePattern, SleeveRef};
+
+        let db = crate::test_support::shared_card_db();
+        let mut scenario = GameScenario::new();
+        let card = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, db);
+        let token = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, db);
+        for id in [card, token] {
+            let object = scenario.state.objects.get_mut(&id).unwrap();
+            object.face_down = true;
+            object.controller = P1;
+            object.is_token = id == token;
+        }
+        let sleeve = SleeveRef::Pattern {
+            pattern: SleevePattern::Panel,
+            color: SleeveColor::from_rgb(0x171e2a),
+        };
+        for dressed in [P0, P1] {
+            scenario.state.players[0].set_setup_sleeve((dressed == P0).then_some(sleeve));
+            scenario.state.players[1].set_setup_sleeve((dressed == P1).then_some(sleeve));
+            let wire =
+                serde_json::to_value(ClientGameStateRef::wrap(&scenario.state, Some(P0))).unwrap();
+            let backs = &wire["state"]["card_back_seats"];
+            let card_back = &backs[card.0.to_string()];
+            assert_eq!(card_back, &backs[token.0.to_string()]);
+            assert_eq!(card_back.as_u64(), (dressed == P0).then_some(0));
+        }
     }
 
     fn shared_piles_wire(state: &GameState, viewer: Option<PlayerId>) -> serde_json::Value {
@@ -11380,5 +11689,115 @@ mod tests {
                 "filtered views collapse for viewer {viewer:?}"
             );
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // `teammates` — the engine-projected teammate membership.
+    //
+    // Every test below asserts through `derive_views` / `derive_filtered_views`
+    // / `ClientGameStateRef::wrap`, never through the private projector, so
+    // each one also covers the projection wiring: no test here can pass while
+    // the field is left unpopulated.
+    // ---------------------------------------------------------------------
+
+    /// CR 102.3: in Two-Headed Giant each seat's teammates are the other seat
+    /// on its side — both pairs, with no cross-team or self entries.
+    #[test]
+    fn teammates_pair_both_two_headed_giant_sides() {
+        let state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        let expected: BTreeMap<PlayerId, Vec<PlayerId>> = [
+            (PlayerId(0), vec![PlayerId(1)]),
+            (PlayerId(1), vec![PlayerId(0)]),
+            (PlayerId(2), vec![PlayerId(3)]),
+            (PlayerId(3), vec![PlayerId(2)]),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(derive_views(&state, None).teammates, expected);
+    }
+
+    /// CR 102.3: on an Archenemy board the heroes are each other's teammates
+    /// and the archenemy seat stands alone.
+    #[test]
+    fn teammates_list_fellow_heroes_for_archenemy() {
+        let state = GameState::new(FormatConfig::archenemy(), 6, 42);
+        let teammates = derive_views(&state, None).teammates;
+        assert!(
+            !teammates.contains_key(&PlayerId(0)),
+            "the archenemy stands alone"
+        );
+        for hero in 1..6u8 {
+            let expected: Vec<PlayerId> = (1..6u8)
+                .filter(|&mate| mate != hero)
+                .map(PlayerId)
+                .collect();
+            assert_eq!(
+                teammates.get(&PlayerId(hero)),
+                Some(&expected),
+                "hero {hero}"
+            );
+        }
+    }
+
+    /// Omission rule: formats without teams carry no `teammates` entry on the
+    /// wire. Pinning row — it compiles and passes both before and after the
+    /// projection lands.
+    #[test]
+    fn teammates_omitted_for_individual_formats() {
+        for format in [FormatConfig::commander(), FormatConfig::freeform()] {
+            let state = GameState::new(format, 4, 42);
+            let json =
+                serde_json::to_string(&ClientGameStateRef::wrap(&state, None)).expect("serialize");
+            assert!(
+                !json.contains("teammates"),
+                "individual formats must omit teammates from the wire payload"
+            );
+        }
+    }
+
+    /// Sides-stability: a departed seat stays listed as its side's mate — the
+    /// projector reads `sides()`, not living-only `team_members()`.
+    #[test]
+    fn teammates_keep_a_departed_seat_listed() {
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        state.players[0].is_eliminated = true;
+        state.eliminated_players.push(PlayerId(0));
+        let teammates = derive_views(&state, None).teammates;
+        assert_eq!(teammates.get(&PlayerId(0)), Some(&vec![PlayerId(1)]));
+        assert_eq!(teammates.get(&PlayerId(1)), Some(&vec![PlayerId(0)]));
+    }
+
+    /// Membership is public seat information: every viewer receives the same
+    /// projection.
+    #[test]
+    fn teammates_are_identical_for_every_viewer() {
+        let state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        let expected = derive_views(&state, None).teammates;
+        assert!(!expected.is_empty(), "reach: the team board projects mates");
+        for viewer in [None, Some(PlayerId(0)), Some(PlayerId(2))] {
+            assert_eq!(
+                derive_filtered_views(&state, &state, viewer).teammates,
+                expected,
+                "filtered views agree for viewer {viewer:?}"
+            );
+        }
+    }
+
+    /// The envelope carries the projection to the client, and snapshots that
+    /// predate the field still deserialize.
+    #[test]
+    fn teammates_survive_the_client_envelope() {
+        let state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        let wire = serde_json::to_value(ClientGameStateRef::wrap(&state, None))
+            .expect("serialize client state");
+        assert_eq!(
+            wire["derived"]["teammates"],
+            serde_json::json!({"0": [1], "1": [0], "2": [3], "3": [2]})
+        );
+        // Legacy snapshots predate the field: `#[serde(default)]` keeps them
+        // deserializing. Compares against `default()` rather than naming the
+        // field so this row compiles both before and after the projection lands.
+        let legacy: DerivedViews = serde_json::from_str("{}").expect("deserialize legacy");
+        assert_eq!(legacy, DerivedViews::default());
     }
 }

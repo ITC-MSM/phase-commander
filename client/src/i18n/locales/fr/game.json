@@ -1738,6 +1738,7 @@
       "labelConfirm": "Confirmer ({{selected}}/{{count}})"
     },
     "sacrifice": {
+      "subtitleRange": "Choisissez entre {{min}} et {{max}} permanents à sacrifier",
       "title": "Sacrifier",
       "subtitle_one": "Choisissez {{count}} permanent à sacrifier",
       "subtitle_other": "Choisissez {{count}} permanents à sacrifier"
@@ -1849,7 +1850,8 @@
     },
     "spellCopyOrder": {
       "title": "Ordonner les copies",
-      "subtitle": "Choisissez le sort dont la copie va ensuite sur la pile"
+      "subtitle": "Choisissez le sort ou la capacité dont la copie va ensuite sur la pile",
+      "unknownEntry": "Sort ou capacité"
     },
     "memberOrder": {
       "title": "Ordonnez les cartes",
@@ -2542,6 +2544,10 @@
     "dontAskAgainForSameCard": "Utiliser ce choix pour chaque copie de cette carte dans cette partie"
   },
   "keywordDetail": {
+    "protectionOr": " ou ",
+    "protectionYouControl": "{{quality}} que vous contrôlez",
+    "protectionOpponentsControl": "{{quality}} que vos adversaires contrôlent",
+    "protectionFrom": "contre {{quality}}",
     "selfManaCost": "son coût de mana",
     "selfManaValue": "sa valeur de mana",
     "manaCostReduced": "son coût de mana réduit de {{reduction}}",

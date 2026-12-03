@@ -9060,6 +9060,8 @@ fn parse_player_action_past_tense(input: &str) -> OracleResult<'_, PlayerActionK
             PlayerActionKind::SearchedLibrary,
             alt((tag("searched their library"), tag("searched a library"))),
         ),
+        // "Faced a dilemma" — chose one or more modes for a spell or ability.
+        value(PlayerActionKind::FaceDilemma, tag("faced a dilemma")),
     ))
     .parse(input)
 }
@@ -11284,24 +11286,7 @@ fn parse_there_are_conditions_with_quantity(
     parse_quantity: for<'a> fn(&'a str) -> OracleResult<'a, QuantityRef>,
 ) -> OracleResult<'_, StaticCondition> {
     let (rest, _) = tag("there are ").parse(input)?;
-    let (rest, prefix) = opt(parse_strict_comparator_prefix).parse(rest)?;
-    // CR 107.1: GE is `"N or more "` / `"at least N "` via `parse_ge_threshold`;
-    // a following space is already consumed there, so do not `tag(" ")` after a
-    // GE hit. Bare N (EQ / strict-prefix remainder) is `parse_number` + space
-    // only when GE fails.
-    let (rest, (n, ge)) = alt((
-        map(parse_ge_threshold, |n| (n, true)),
-        map(terminated(parse_number, tag(" ")), |n| (n, false)),
-    ))
-    .parse(rest)?;
-    let comparator = match (prefix, ge) {
-        // "fewer than N or more" / "fewer than at least N" is not English —
-        // refuse to guess.
-        (Some(_), true) => return Err(oracle_err(input)),
-        (Some(c), false) => c,
-        (None, true) => Comparator::GE,
-        (None, false) => Comparator::EQ,
-    };
+    let (rest, (comparator, n)) = parse_cardinality_threshold(rest)?;
     match parse_filtered_zone_card_count(rest) {
         Ok((rest, qty)) => return Ok((rest, make_quantity_comparison(qty, comparator, n))),
         Err(nom::Err::Error(_)) => {}
@@ -11335,6 +11320,28 @@ fn parse_there_are_conditions_with_quantity(
             n,
         ),
     ))
+}
+
+fn parse_cardinality_threshold(input: &str) -> OracleResult<'_, (Comparator, u32)> {
+    let (rest, prefix) = opt(parse_strict_comparator_prefix).parse(input)?;
+    // GE is `"N or more "` / `"at least N "` via `parse_ge_threshold`;
+    // a following space is already consumed there, so do not `tag(" ")` after a
+    // GE hit. Bare N (EQ / strict-prefix remainder) is `parse_number` + space
+    // only when GE fails.
+    let (rest, (n, ge)) = alt((
+        map(parse_ge_threshold, |n| (n, true)),
+        map(terminated(parse_number, tag(" ")), |n| (n, false)),
+    ))
+    .parse(rest)?;
+    let comparator = match (prefix, ge) {
+        // "fewer than N or more" / "fewer than at least N" is not English —
+        // refuse to guess.
+        (Some(_), true) => return Err(oracle_err(input)),
+        (Some(c), false) => c,
+        (None, true) => Comparator::GE,
+        (None, false) => Comparator::EQ,
+    };
+    Ok((rest, (comparator, n)))
 }
 
 /// CR 109.2a + CR 400.1: A card description with a named zone counts matching
@@ -11478,6 +11485,7 @@ fn parse_no_cards_in_that_graveyard(input: &str) -> OracleResult<'_, StaticCondi
 /// CR 406.6 + CR 607.2a + CR 603.4: presence/absence gate over the source's
 /// linked-exile pool. Two grammatical surfaces, one axis:
 ///   subject-first  — "a card is exiled with ~" / "one or more cards are exiled with ~"  → count >= 1
+///   counted        — "<threshold> cards have been exiled with ~"
 ///   existential    — "there are cards exiled with ~"                                    → count >= 1
 ///                    "there are no cards exiled with ~"                                 → count == 0
 /// The bare plural existential reads as "one or more" (GE 1); the "no" pole is
@@ -11490,6 +11498,10 @@ fn parse_card_exiled_with_source_condition(input: &str) -> OracleResult<'_, Stat
     let (rest, (comparator, n)) = alt((
         value((Comparator::GE, 1u32), tag("a card is ")),
         value((Comparator::GE, 1u32), tag("one or more cards are ")),
+        terminated(
+            parse_cardinality_threshold,
+            alt((tag("cards have been "), tag("card has been "))),
+        ),
         value((Comparator::EQ, 0u32), tag("there are no cards ")),
         value((Comparator::GE, 1u32), tag("there are cards ")),
     ))
@@ -11498,7 +11510,13 @@ fn parse_card_exiled_with_source_condition(input: &str) -> OracleResult<'_, Stat
     let (rest, _) = parse_exiled_with_source_self_ref(rest)?;
     Ok((
         rest,
-        make_quantity_comparison(QuantityRef::CardsExiledBySource, comparator, n),
+        make_quantity_comparison(
+            QuantityRef::CardsExiledBySource {
+                card_types: Vec::new(),
+            },
+            comparator,
+            n,
+        ),
     ))
 }
 
@@ -11527,7 +11545,9 @@ fn parse_all_cards_exiled_with_source_share_quality(
     let (rest, _) = tag(" share a ").parse(rest)?;
     let (rest, quality) = parse_shared_quality(rest)?;
     let pool = || QuantityExpr::Ref {
-        qty: QuantityRef::CardsExiledBySource,
+        qty: QuantityRef::CardsExiledBySource {
+            card_types: Vec::new(),
+        },
     };
     Ok((
         rest,
@@ -11641,7 +11661,7 @@ fn parse_single_card_type_before_zone(input: &str) -> OracleResult<'_, Vec<TypeF
     Ok((rest, parse_zone_card_type_text(type_text)))
 }
 
-fn parse_zone_card_type_text(type_text: &str) -> Vec<TypeFilter> {
+pub(crate) fn parse_zone_card_type_text(type_text: &str) -> Vec<TypeFilter> {
     fn collect_type_filters(filter: TargetFilter, out: &mut Vec<TypeFilter>) {
         match filter {
             TargetFilter::Typed(TypedFilter { type_filters, .. }) => out.extend(type_filters),
@@ -14459,10 +14479,12 @@ mod tests {
                 "controller pinned to You via inject_controller_you for {text:?}"
             );
             assert!(
-                tf.properties.contains(&FilterProp::Owned {
-                    controller: ControllerRef::Opponent,
+                tf.properties.contains(&FilterProp::Not {
+                    prop: Box::new(FilterProp::Owned {
+                        controller: ControllerRef::You
+                    }),
                 }),
-                "filter must carry Owned{{Opponent}} (\"you don't own it\") for {text:?}, \
+                "filter must negate Owned{{You}} (\"you don't own it\") for {text:?}, \
                  got {:?}",
                 tf.properties
             );
@@ -16909,7 +16931,10 @@ mod tests {
     fn test_bare_card_exiled_with_source_still_parses() {
         let (rest, c) = parse_inner_condition("a card is exiled with ~").unwrap();
         assert_eq!(rest, "");
-        assert_eq!(c, make_quantity_ge(QuantityRef::CardsExiledBySource, 1));
+        assert_eq!(
+            c,
+            make_quantity_ge(QuantityRef::CardsExiledBySource { card_types: vec![] }, 1)
+        );
     }
 
     #[test]
@@ -18319,22 +18344,43 @@ mod tests {
         assert_eq!(c, StaticCondition::EnchantedIsFaceDown);
     }
 
-    // CR 406.6 + CR 607.1: Veteran Survivor — threshold over linked-exile pile.
+    // CR 406.6 + CR 607.2a: Both word orders count the same linked-exile pile.
     #[test]
-    fn test_there_are_three_or_more_cards_exiled_with_source() {
+    fn test_counted_cards_exiled_with_source() {
+        for text in [
+            "there are three or more cards exiled with this creature",
+            "three or more cards have been exiled with this artifact",
+        ] {
+            let (rest, condition) = parse_inner_condition(text).unwrap();
+            assert_eq!(rest, "", "{text}");
+            assert_eq!(
+                condition,
+                make_quantity_ge(QuantityRef::CardsExiledBySource { card_types: vec![] }, 3),
+                "{text}"
+            );
+        }
+    }
+
+    // CR 406.6 + CR 607.2a + CR 205.2a: Negative Zone Portal — a type infix
+    // narrows the linked-exile threshold ("four or more creature cards
+    // exiled with ~" counts only creatures).
+    #[test]
+    fn test_there_are_four_or_more_creature_cards_exiled_with_source() {
         let (rest, c) =
-            parse_inner_condition("there are three or more cards exiled with ~").unwrap();
+            parse_inner_condition("there are four or more creature cards exiled with ~").unwrap();
         assert_eq!(rest, "");
         match c {
             StaticCondition::QuantityComparison {
                 lhs:
                     QuantityExpr::Ref {
-                        qty: QuantityRef::CardsExiledBySource,
+                        qty: QuantityRef::CardsExiledBySource { card_types },
                     },
                 comparator: Comparator::GE,
-                rhs: QuantityExpr::Fixed { value: 3 },
-            } => {}
-            other => panic!("expected CardsExiledBySource GE 3, got {other:?}"),
+                rhs: QuantityExpr::Fixed { value: 4 },
+            } => {
+                assert_eq!(card_types, vec![TypeFilter::Creature]);
+            }
+            other => panic!("expected filtered CardsExiledBySource GE 4, got {other:?}"),
         }
     }
 
@@ -18349,7 +18395,7 @@ mod tests {
             StaticCondition::QuantityComparison {
                 lhs:
                     QuantityExpr::Ref {
-                        qty: QuantityRef::CardsExiledBySource,
+                        qty: QuantityRef::CardsExiledBySource { .. },
                     },
                 comparator: Comparator::GE,
                 rhs: QuantityExpr::Fixed { value: 2 },
@@ -18366,7 +18412,7 @@ mod tests {
             StaticCondition::QuantityComparison {
                 lhs:
                     QuantityExpr::Ref {
-                        qty: QuantityRef::CardsExiledBySource,
+                        qty: QuantityRef::CardsExiledBySource { .. },
                     },
                 comparator: Comparator::GE,
                 rhs: QuantityExpr::Fixed { value: 1 },
@@ -18386,7 +18432,7 @@ mod tests {
             StaticCondition::QuantityComparison {
                 lhs:
                     QuantityExpr::Ref {
-                        qty: QuantityRef::CardsExiledBySource,
+                        qty: QuantityRef::CardsExiledBySource { .. },
                     },
                 comparator: Comparator::GE,
                 rhs: QuantityExpr::Fixed { value: 1 },
@@ -18412,7 +18458,7 @@ mod tests {
             StaticCondition::QuantityComparison {
                 lhs:
                     QuantityExpr::Ref {
-                        qty: QuantityRef::CardsExiledBySource,
+                        qty: QuantityRef::CardsExiledBySource { .. },
                     },
                 comparator: Comparator::EQ,
                 rhs: QuantityExpr::Fixed { value: 0 },
@@ -23976,7 +24022,7 @@ mod tests {
             let (rest, c) = parse_inner_condition(text).unwrap();
             assert_eq!(rest, "", "{text}");
             let pool = QuantityExpr::Ref {
-                qty: QuantityRef::CardsExiledBySource,
+                qty: QuantityRef::CardsExiledBySource { card_types: vec![] },
             };
             assert_eq!(
                 c,

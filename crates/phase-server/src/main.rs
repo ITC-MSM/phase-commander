@@ -57,9 +57,9 @@ use engine::ai_support::{
     with_viewer_actions as engine_with_viewer_actions,
 };
 use engine::database::{CardDatabase, ComboTable};
+use engine::game::deck_validation::validate_player_deck_for_format;
 use engine::game::derived_views::derive_filtered_views;
 use engine::game::interaction::{derive_viewer_interaction, object_action_payloads};
-use engine::game::validate_name_deck_for_format_full;
 use engine::types::action_rejection::{ActionRejection, ActionRejectionCode};
 use engine::types::actions::GameAction;
 use engine::types::events::GameEvent;
@@ -6425,15 +6425,9 @@ fn ai_seat_setups(
     for (seat, effective) in seats.into_iter().zip(effective_decks) {
         let effective = effective.expect("every unresolved AI seat was assigned a deck");
         if let Some(fc) = format_config {
-            if let Err(reasons) = validate_name_deck_for_format_full(
+            if let Err(reasons) = validate_player_deck_for_format(
                 db,
-                &effective.main_deck,
-                &effective.sideboard,
-                &effective.commander,
-                &effective.companion,
-                &effective.planar_deck,
-                &effective.scheme_deck,
-                &effective.signature_spell,
+                effective.clone().into(),
                 // Constructed play: no draft, no concession.
                 &[],
                 fc,
@@ -12702,9 +12696,43 @@ async fn handle_resync_state(
     let _ = tx.send(ServerMessage::error(FULL_SOCKET_AUTHORITY_REJECTION));
 }
 
+fn admit_client_deck_printings(message: &mut ClientMessage) {
+    use engine::types::card_printing::admit_validated_deck_printings;
+    use seat_reducer::types::{SeatKind, SeatMutation};
+
+    match message {
+        ClientMessage::CreateGame { deck }
+        | ClientMessage::JoinGame { deck, .. }
+        | ClientMessage::JoinGameWithPassword { deck, .. }
+        | ClientMessage::SubmitTournamentDeck { deck, .. } => {
+            admit_validated_deck_printings(&mut deck.printings);
+        }
+        ClientMessage::CreateGameWithSettings { deck, ai_seats, .. } => {
+            admit_validated_deck_printings(&mut deck.printings);
+            for seat in ai_seats {
+                if let Some(DeckChoice::DeckList(deck)) = &mut seat.deck {
+                    admit_validated_deck_printings(&mut deck.printings);
+                }
+            }
+        }
+        ClientMessage::SeatMutate {
+            mutation:
+                SeatMutation::SetKind {
+                    kind:
+                        SeatKind::Ai {
+                            deck: DeckChoice::DeckList(deck),
+                            ..
+                        },
+                    ..
+                },
+        } => admit_validated_deck_printings(&mut deck.printings),
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_client_message(
-    client_msg: ClientMessage,
+    mut client_msg: ClientMessage,
     resync: Option<socket_mailbox::ResyncPermit>,
     socket: &mut NegotiatedSocket,
     state: &SharedState,
@@ -12769,6 +12797,7 @@ async fn handle_client_message(
         }
     }
 
+    admit_client_deck_printings(&mut client_msg);
     match client_msg {
         ClientMessage::ClientHello { .. } | ClientMessage::Ping { .. } => {
             unreachable!("the independent decoder consumes handshake and heartbeat frames");
@@ -13730,15 +13759,9 @@ async fn handle_client_message(
                             )));
                         }
                         // Server-hosted constructed play has no draft set list.
-                        if let Err(reasons) = validate_name_deck_for_format_full(
+                        if let Err(reasons) = validate_player_deck_for_format(
                             &card_db,
-                            &deck.main_deck,
-                            &deck.sideboard,
-                            &deck.commander,
-                            &deck.companion,
-                            &deck.planar_deck,
-                            &deck.scheme_deck,
-                            &deck.signature_spell,
+                            deck.clone().into(),
                             &[],
                             format,
                             Some(match_type),
@@ -20200,6 +20223,10 @@ mod issue_4548_full_create_tests {
     /// Connects to a fresh full-mode server, hellos, sends one AI-seat
     /// settings-create frame under `format`, and returns the first reply.
     async fn ai_create_first_reply(format: engine::types::format::FormatConfig) -> ServerMessage {
+        settings_create_first_reply(ai_create_frame(format)).await
+    }
+
+    async fn settings_create_first_reply(frame: ClientMessage) -> ServerMessage {
         let (url, server, _temp_dir, _game_db) = spawn_full_mode_server().await;
         let result = tokio::time::timeout(Duration::from_secs(2), async {
             let (mut socket, _) = tokio_tungstenite::connect_async(url)
@@ -20210,12 +20237,31 @@ mod issue_4548_full_create_tests {
                 ServerMessage::ServerHello { .. }
             ));
             send_test_message(&mut socket, &hello_frame(), false).await;
-            send_test_message(&mut socket, &ai_create_frame(format), false).await;
+            send_test_message(&mut socket, &frame, false).await;
             recv_server_message(&mut socket).await
         })
         .await;
         server.abort();
         result.expect("create reply must arrive before the timeout")
+    }
+
+    #[tokio::test]
+    async fn supplementary_gate_rejects_a_host_registration_on_an_engine_supplied_seat() {
+        let mut frame = ai_create_frame(engine::types::format::FormatConfig::dandan());
+        let ClientMessage::CreateGameWithSettings { deck, ai_seats, .. } = &mut frame else {
+            unreachable!()
+        };
+        ai_seats.clear();
+        deck.sticker_sheets.push("Unknown sheet".into());
+        let reply = settings_create_first_reply(frame).await;
+        let ServerMessage::Error { code, message } = reply else {
+            panic!("unexpected {reply:?}")
+        };
+        assert_eq!(code, Some(ServerErrorCode::DeckRejected));
+        assert!(
+            message.contains("Sticker sheets: unknown sheet"),
+            "{message}"
+        );
     }
 
     /// `Planechase` with AI seats is refused before deck validation runs.
@@ -21624,6 +21670,87 @@ mod issue_4548_full_create_tests {
     }
 
     #[tokio::test]
+    async fn full_websocket_create_and_join_project_the_far_seats_sleeve() {
+        use engine::types::sleeve::{SleeveColor, SleevePattern, SleeveRef};
+        use serde_json::json;
+
+        let (url, server, _temp_dir, _app) = spawn_full_mode_server().await;
+        timed(server, async {
+            let sleeves = [
+                (
+                    Some(json!({"type": "Pattern", "pattern": "Panel", "color": "#171E2A"})),
+                    Some(SleeveRef::Pattern {
+                        pattern: SleevePattern::Panel,
+                        color: SleeveColor::from_rgb(0x171e2a),
+                    }),
+                ),
+                (None, None),
+                (Some(json!({"type": "Pattern", "pattern": "Future", "color": "#171e2a"})), None),
+                (Some(json!({"type": "Pattern", "pattern": "Panel", "color": 42})), None),
+            ];
+            let deck = |sleeve: Option<&serde_json::Value>| {
+                let mut payload = json!({"main_deck": []});
+                if let Some(sleeve) = sleeve {
+                    payload["sleeve"] = sleeve.clone();
+                }
+                payload
+            };
+            for (password_room, case) in [false, true]
+                .into_iter()
+                .flat_map(|password_room| (0..sleeves.len()).map(move |case| (password_room, case)))
+            {
+                let (host_input, host_sleeve) = &sleeves[case];
+                let (guest_input, guest_sleeve) = &sleeves[(case + 1) % sleeves.len()];
+                let mut host = connect_and_hello(url.clone()).await;
+                let mut guest = connect_and_hello(url.clone()).await;
+                let create = if password_room {
+                    json!({"type": "CreateGameWithSettings", "data": {
+                        "deck": deck(host_input.as_ref()), "display_name": "Host", "public": true,
+                        "player_count": 2, "password": "pw", "start_when_full": true
+                    }})
+                } else {
+                    json!({"type": "CreateGame", "data": {"deck": deck(host_input.as_ref())}})
+                };
+                host.send(WsMessage::Text(create.to_string().into()))
+                    .await
+                    .unwrap();
+                let code = loop {
+                    match recv_server_message(&mut host).await {
+                        ServerMessage::GameCreated { game_code, .. } => break game_code,
+                        error @ ServerMessage::Error { .. } => panic!("{error:?}"),
+                        _ => {}
+                    }
+                };
+                let join = if password_room {
+                    json!({"type": "JoinGameWithPassword", "data": {
+                        "game_code": code, "deck": deck(guest_input.as_ref()), "display_name": "Guest", "password": "pw"
+                    }})
+                } else {
+                    json!({"type": "JoinGame", "data": {"game_code": code, "deck": deck(guest_input.as_ref())}})
+                };
+                guest
+                    .send(WsMessage::Text(join.to_string().into()))
+                    .await
+                    .unwrap();
+                let ServerMessage::GameStarted { state, .. } = settled_reply(&mut guest).await
+                else {
+                    panic!("guest did not receive the initial game projection");
+                };
+                assert_eq!(*state.players[0].sleeve.get(), *host_sleeve);
+                loop {
+                    if let ServerMessage::GameStarted { state, .. } =
+                        recv_server_message(&mut host).await
+                    {
+                        assert_eq!(*state.players[1].sleeve.get(), *guest_sleeve);
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_legacy_join_into_an_unregistered_legacy_room_starts_the_game() {
         let (url, server, _temp_dir, app) = spawn_full_mode_server().await;
         timed(server, async {
@@ -21832,13 +21959,65 @@ mod issue_4548_full_create_tests {
         let (url, server, _temp_dir, _app_state) =
             spawn_server_with_mode(ServerMode::LobbyOnly).await;
         let result = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut socket = connect_and_hello(url).await;
-            let reply = create_outcome(
-                &mut socket,
-                &create_frame(Some("BOTLB1"), Some("peer-1"), vec![]),
+            let code = "BOTLB1";
+            let mut host = connect_and_hello(url.clone()).await;
+            let create = |peer| create_frame(Some(code), Some(peer), vec![]);
+            assert_eq!(
+                created_code(create_outcome(&mut host, &create("peer-1")).await),
+                code
+            );
+            send_test_message(
+                &mut host,
+                &ClientMessage::UnregisterLobby {
+                    game_code: code.into(),
+                },
+                false,
             )
             .await;
-            assert_eq!(created_code(reply), "BOTLB1");
+            assert_eq!(
+                created_code(create_outcome(&mut host, &create("peer-2")).await),
+                code
+            );
+
+            let (mut guest, _) = tokio_tungstenite::connect_async(url)
+                .await
+                .expect("connect");
+            assert!(matches!(
+                recv_server_message(&mut guest).await,
+                ServerMessage::ServerHello {
+                    mode: ServerMode::LobbyOnly,
+                    ..
+                }
+            ));
+            let mut hello = test_client_hello(Vec::new());
+            let ClientMessage::ClientHello {
+                protocol_version, ..
+            } = &mut hello
+            else {
+                unreachable!();
+            };
+            *protocol_version = PROTOCOL_VERSION - 1;
+            send_test_message(&mut guest, &hello, false).await;
+            send_test_message(
+                &mut guest,
+                &ClientMessage::LookupJoinTarget {
+                    game_code: code.into(),
+                    password: None,
+                    reserve: false,
+                    display_name: None,
+                    release_reservation_token: None,
+                },
+                false,
+            )
+            .await;
+            assert!(matches!(
+                recv_server_message(&mut guest).await,
+                ServerMessage::JoinTargetInfo { .. }
+            ));
+            send_test_message(&mut guest, &password_join(code, None, None), false).await;
+            assert!(matches!(recv_server_message(&mut guest).await,
+                ServerMessage::PeerInfo { game_code, host_peer_id, .. }
+                    if game_code == code && host_peer_id == "peer-2"));
         })
         .await;
         server.abort();
@@ -25704,6 +25883,121 @@ mod game_submission_tests {
         .await;
         server.abort();
         result.expect("stale socket replacement scenario timed out");
+    }
+
+    #[tokio::test]
+    async fn full_websocket_admits_constructed_finishes_by_section_for_both_decks() {
+        use engine::types::card_printing::CardPrinting;
+        use engine::types::format::FormatConfig;
+        use serde_json::{json, Value};
+
+        let commander = "Isamaru, Hound of Konda";
+        let mut cards = serde_json::Map::new();
+        for (fixture, key) in [
+            (
+                include_str!("../../engine/tests/fixtures/integration_cards/i.jsonl"),
+                "isamaru, hound of konda",
+            ),
+            (
+                include_str!("../../engine/tests/fixtures/integration_cards/p.jsonl"),
+                "plains",
+            ),
+        ] {
+            let card = fixture
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|entry| entry["key"] == key)
+                .expect("real printed card fixture");
+            cards.insert(key.to_owned(), card["card"].clone());
+        }
+        let db = CardDatabase::from_json_str(&Value::Object(cards).to_string()).unwrap();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut host = connect_and_hello(url.clone()).await;
+                let deck: DeckData = serde_json::from_value(json!({
+                    "main_deck": vec!["Plains"; 99],
+                    "commander": [commander],
+                    "printings": [
+                        {"section":"commander", "name":commander, "count":1,
+                         "printing":{"set_code":"chk","collector_number":"19","finish":{"foil":"standard"}}},
+                        {"section":"main_deck", "name":"Plains", "count":99,
+                         "printing":{"set_code":"m21","collector_number":"260","finish":{"foil":"standard"}}}
+                    ],
+                }))
+                .unwrap();
+                let mut commander_art = CardPrinting::owner("chk", "19");
+                commander_art.finish = Some(json!({"foil":"standard"}));
+                let mut main_art = CardPrinting::owner("m21", "260");
+                main_art.finish = Some(json!({"foil":"standard"}));
+                let (game_code, player_token, full_key) = create_started_ai_game(
+                    &mut host,
+                    None,
+                    deck,
+                    Some(FormatConfig::freeform_commander()),
+                )
+                .await;
+                {
+                    let session = lock_session(&app.sessions, &game_code)
+                        .await
+                        .expect("started session");
+                    let persisted = session.to_persisted();
+                    assert_eq!(persisted.deck_pools.len(), 2);
+                    for pool in persisted.deck_pools {
+                        let record = pool.printings.get().as_ref().expect("submitted art rows");
+                        assert_eq!(record.rows().len(), 2);
+                        assert_eq!(record.rows()[0].printing, commander_art);
+                        assert_eq!(record.rows()[1].printing, main_art);
+                    }
+                    for owner in [PlayerId(0), PlayerId(1)] {
+                        let object = session
+                            .state
+                            .objects
+                            .values()
+                            .find(|object| object.owner == owner && object.name == commander)
+                            .expect("commander made it into match setup");
+                        assert_eq!(
+                            object.printing.get().as_deref(),
+                            Some(&commander_art)
+                        );
+                    }
+                }
+
+                let mut current = connect_and_hello(url).await;
+                send_test_message(
+                    &mut current,
+                    &ClientMessage::Reconnect {
+                        game_code,
+                        player_token,
+                        full_key,
+                    },
+                    false,
+                )
+                .await;
+                loop {
+                    match recv_server_message(&mut current).await {
+                        ServerMessage::GameStarted {
+                            state, your_player, ..
+                        } => {
+                            assert_eq!(your_player, PlayerId(0));
+                            let mut visible = state
+                                .objects
+                                .values()
+                                .filter(|object| object.owner == your_player);
+                            assert!(visible.any(|object| object.name == "Plains"
+                                && object.printing.get().as_deref() == Some(&main_art)));
+                            break;
+                        }
+                        ServerMessage::Error { message, .. } => {
+                            panic!("current reconnect failed: {message}")
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+        server.abort();
+        result.expect("Full WebSocket construction and projection timed out");
     }
 
     #[tokio::test]
@@ -29765,6 +30059,39 @@ mod ai_seat_setup_tests {
                 .len(),
             setups[0].resolved.main_deck.len()
         );
+    }
+
+    #[test]
+    fn supplementary_gate_checks_the_configured_ai_deck() {
+        let db = db_with(&["Forest"]);
+        let mut choice = list(&["Forest"; 60]);
+        for legal in [true, false] {
+            if !legal {
+                let DeckChoice::DeckList(deck) = &mut choice else {
+                    unreachable!()
+                };
+                deck.sticker_sheets.push("Unknown sheet".into());
+            }
+            let result = ai_seat_setups(
+                &db,
+                &ComboTable::default(),
+                &[request(Some(choice.clone()), None)],
+                2,
+                Some(&FormatConfig::standard()),
+                MatchType::Bo1,
+                1,
+                AiDeckManifest::bundled(),
+            );
+            if legal {
+                assert_eq!(result.unwrap().len(), 1);
+            } else {
+                let reason = result.unwrap_err();
+                assert!(
+                    reason.contains("seat 1") && reason.contains("Sticker sheets: unknown sheet"),
+                    "{reason}"
+                );
+            }
+        }
     }
 
     #[test]

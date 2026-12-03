@@ -1738,6 +1738,7 @@
       "labelConfirm": "Conferma ({{selected}}/{{count}})"
     },
     "sacrifice": {
+      "subtitleRange": "Scegli da {{min}} a {{max}} permanenti da sacrificare",
       "title": "Sacrifica",
       "subtitle_one": "Scegli {{count}} permanente da sacrificare",
       "subtitle_other": "Scegli {{count}} permanenti da sacrificare"
@@ -1849,7 +1850,8 @@
     },
     "spellCopyOrder": {
       "title": "Ordina le copie",
-      "subtitle": "Scegli la magia la cui copia va successivamente in pila"
+      "subtitle": "Scegli la magia o l’abilità la cui copia va successivamente in pila",
+      "unknownEntry": "Magia o abilità"
     },
     "memberOrder": {
       "title": "Ordina le carte",
@@ -2542,6 +2544,10 @@
     "dontAskAgainForSameCard": "Usa questa scelta per ogni copia di questa carta in questa partita"
   },
   "keywordDetail": {
+    "protectionOr": " o ",
+    "protectionYouControl": "{{quality}} che controlli",
+    "protectionOpponentsControl": "{{quality}} che i tuoi avversari controllano",
+    "protectionFrom": "da {{quality}}",
     "selfManaCost": "il suo costo di mana",
     "selfManaValue": "il suo valore di mana",
     "manaCostReduced": "il suo costo di mana ridotto di {{reduction}}",

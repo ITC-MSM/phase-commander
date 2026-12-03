@@ -2322,13 +2322,17 @@ pub(crate) enum PopulationAnaphor {
     /// "of those <noun>" / "of these <noun>" — a type word restating the
     /// population ("permanents", "cards", "creatures", a subtype).
     Restated(TypeFilter),
+    /// "of those tokens" / "of these tokens" — the object-status noun for a
+    /// population of tokens (CR 111.1). "Token" is not a card type, so it is
+    /// not a [`TypeFilter`] restatement.
+    Tokens,
 }
 
 /// CR 608.2c: parse the demonstrative population of a leading for-each
 /// clause — "of them", "of those permanents", "of these creatures". Callers
 /// require it to consume the whole isolated clause, so a qualified population
-/// ("of those cards that …", "of those opponents who …") or a noun that is not
-/// a type word ("of those colors", "of those tokens") declines.
+/// ("of those cards that …", "of those opponents who …") or a noun that is
+/// neither a type word nor "tokens" ("of those colors") declines.
 pub(crate) fn parse_population_anaphor(input: &str) -> OracleResult<'_, PopulationAnaphor> {
     preceded(tag("of "), parse_population_referent).parse(input)
 }
@@ -2338,9 +2342,14 @@ pub(crate) fn parse_population_anaphor(input: &str) -> OracleResult<'_, Populati
 fn parse_population_referent(input: &str) -> OracleResult<'_, PopulationAnaphor> {
     alt((
         value(PopulationAnaphor::Pronoun, tag("them")),
-        map(
-            preceded(alt((tag("those "), tag("these "))), parse_type_filter_word),
-            PopulationAnaphor::Restated,
+        preceded(
+            alt((tag("those "), tag("these "))),
+            alt((
+                // CR 111.1: "tokens" names the objects' token status, tried
+                // before the type-word reading.
+                value(PopulationAnaphor::Tokens, tag("tokens")),
+                map(parse_type_filter_word, PopulationAnaphor::Restated),
+            )),
         ),
     ))
     .parse(input)
@@ -2361,6 +2370,9 @@ pub(crate) fn parse_restated_population_aggregate_ref<'a>(
     let restates = match &anaphor {
         PopulationAnaphor::Pronoun => true,
         PopulationAnaphor::Restated(type_filter) => type_filter == population,
+        // CR 111.1 + CR 205.2a: "those tokens" identifies tokens, so it cannot
+        // restate a `TypeFilter` population.
+        PopulationAnaphor::Tokens => false,
     };
     if !restates {
         return Err(oracle_err(input));
@@ -4611,17 +4623,33 @@ fn parse_turns_taken_this_game(input: &str) -> OracleResult<'_, QuantityRef> {
 /// `StaticCondition::QuantityComparison` to express thresholds over the source's
 /// linked-exile pile (Veteran Survivor: "three or more cards exiled with ~").
 fn parse_cards_exiled_with_source(input: &str) -> OracleResult<'_, QuantityRef> {
+    // CR 406.6 + CR 607.2a + CR 205.2a: "[<type phrase>] cards exiled with
+    // <self>" — the bare head ("cards exiled with ~") counts every linked
+    // card; a type infix ("creature cards exiled with ~" — Negative Zone
+    // Portal) narrows via the shared zone-count type-text authority (the
+    // same Or-flattening "instant and/or sorcery" reading ZoneCardCount
+    // uses). An infix that yields no types declines rather than silently
+    // counting everything, so neighboring heads ("all cards exiled with ~",
+    // the share-quality arm's) keep routing past this production.
+    if let Ok((after_types, type_text)) =
+        take_until::<_, _, OracleError<'_>>(" cards exiled with ").parse(input)
+    {
+        let (rest, _) = tag::<_, _, OracleError<'_>>(" cards exiled with ").parse(after_types)?;
+        let (rest, _) = parse_exile_link_self_ref(rest)?;
+        let card_types = super::condition::parse_zone_card_type_text(type_text);
+        if card_types.is_empty() {
+            return Err(oracle_err(input));
+        }
+        return Ok((rest, QuantityRef::CardsExiledBySource { card_types }));
+    }
     let (rest, _) = tag("cards exiled with ").parse(input)?;
-    let (rest, _) = alt((
-        tag("~"),
-        tag("it"),
-        preceded(
-            tag("this "),
-            take_while1(|c: char| c.is_ascii_alphabetic() || c == '-'),
-        ),
+    let (rest, _) = parse_exile_link_self_ref(rest)?;
+    Ok((
+        rest,
+        QuantityRef::CardsExiledBySource {
+            card_types: Vec::new(),
+        },
     ))
-    .parse(rest)?;
-    Ok((rest, QuantityRef::CardsExiledBySource))
 }
 
 /// Parse "opponents" / "opponents you have" after "the number of".
@@ -6329,6 +6357,25 @@ pub fn parse_for_each_clause_ref(input: &str) -> OracleResult<'_, QuantityRef> {
     )
 }
 
+/// "Dilemma you've faced this turn"
+/// (after "for each ") — the controller's faced dilemmas this turn, one per
+/// spell or ability whose modes were chosen. "This turn" is the count's own
+/// window, so it is consumed here.
+fn parse_for_each_dilemma_faced_this_turn(input: &str) -> OracleResult<'_, QuantityRef> {
+    value(
+        QuantityRef::PlayerActionsThisTurn {
+            player: PlayerScope::Controller,
+            action: crate::types::event_kinds::PlayerActionKind::FaceDilemma,
+        },
+        (
+            tag("dilemma "),
+            alt((tag("you've"), tag("you have"))),
+            tag(" faced this turn"),
+        ),
+    )
+    .parse(input)
+}
+
 /// Parse "for each differently named <type>" patterns.
 /// Used for patterns like "for each differently named dungeon you've completed".
 /// CR 201.2: Distinct-by-name population count.
@@ -6819,7 +6866,11 @@ fn parse_for_each_clause_ref_with_they_controller<'a>(
         parse_event_context_opponent_dealt_damage,
         parse_for_each_card_drawn_this_way,
         parse_for_each_recipient_attack_count,
-        parse_for_each_spells_before_triggering_spell,
+        // Nested to keep the outer `alt` within nom's tuple arity.
+        alt((
+            parse_for_each_spells_before_triggering_spell,
+            parse_for_each_dilemma_faced_this_turn,
+        )),
         alt((
             alt((
                 parse_for_each_one_life_changed_this_turn,
@@ -9349,13 +9400,21 @@ mod tests {
                 PopulationAnaphor::Restated(TypeFilter::Subtype("Goblin".to_string()))
             ))
         );
+        // CR 111.1: the object-status noun "tokens" under either determiner.
+        assert_eq!(
+            whole("of those tokens"),
+            Ok(("", PopulationAnaphor::Tokens))
+        );
+        assert_eq!(
+            whole("of these tokens"),
+            Ok(("", PopulationAnaphor::Tokens))
+        );
     }
 
     #[test]
     fn population_anaphor_declines_non_type_nouns_and_qualified_populations() {
         for input in [
             "of those colors",
-            "of those tokens",
             "of those opponents",
             "of those players",
             "creature you control",
@@ -9370,6 +9429,7 @@ mod tests {
         for input in [
             "of those cards that have the same name",
             "of those creature cards",
+            "of those tokens you control",
             "of them that share a type",
         ] {
             assert!(
@@ -13929,8 +13989,32 @@ mod tests {
     #[test]
     fn test_parse_number_of_cards_exiled_with_it() {
         let (rest, q) = parse_quantity_ref("the number of cards exiled with it").unwrap();
-        assert_eq!(q, QuantityRef::CardsExiledBySource);
+        assert_eq!(q, QuantityRef::CardsExiledBySource { card_types: vec![] });
         assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn test_parse_number_of_creature_cards_exiled_with_source() {
+        // CR 406.6 + CR 607.2a + CR 205.2a: Negative Zone Portal — a type
+        // infix narrows the linked-exile count ("creature cards exiled
+        // with ~" counts only creatures).
+        let (rest, q) = parse_quantity_ref("the number of creature cards exiled with ~").unwrap();
+        assert_eq!(
+            q,
+            QuantityRef::CardsExiledBySource {
+                card_types: vec![TypeFilter::Creature]
+            }
+        );
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn test_parse_type_infix_with_no_types_declines() {
+        // Fail-closed: an infix that yields no card types must decline
+        // rather than silently count every linked card — and neighboring
+        // heads ("all cards exiled with ~", the share-quality arm's) must
+        // keep routing past this production.
+        assert!(parse_quantity_ref("the number of all cards exiled with ~").is_err());
     }
 
     #[test]

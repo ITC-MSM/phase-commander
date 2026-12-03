@@ -6411,6 +6411,7 @@ mod tests {
             PactTerminalOutcome::Draw => Effect::DamageEachPlayer {
                 amount: QuantityExpr::Fixed { value: 20 },
                 player_filter: PlayerFilter::All,
+                damage_source: None,
             },
         };
         let mut trigger = TriggerDefinition::new(TriggerMode::Phase)
@@ -10286,6 +10287,7 @@ mod tests {
                 current_slot: 0,
                 selected_slots: Vec::new(),
                 current_legal_targets: vec![TargetRef::Object(opp_creature)],
+                repair: None,
             },
             source_id: None,
             description: None,
@@ -11291,6 +11293,7 @@ mod tests {
                 current_slot: 0,
                 selected_slots: Vec::new(),
                 current_legal_targets,
+                repair: None,
             },
         };
         state
@@ -14131,6 +14134,7 @@ mod tests {
                     TargetRef::Player(PlayerId(0)),
                     TargetRef::Player(PlayerId(1)),
                 ],
+                repair: None,
             },
             source_id: None,
             description: None,
@@ -15267,6 +15271,7 @@ mod tests {
             picks: Some(Vec::new()),
             can_keep_rest: true,
             announcer_election: None,
+            announcement_repair: None,
         };
 
         let action = fallback_action_default(&state).expect("fallback returns an action");
@@ -15298,6 +15303,7 @@ mod tests {
             picks: Some(Vec::new()),
             can_keep_rest: false,
             announcer_election: None,
+            announcement_repair: None,
         };
 
         let action = fallback_action_default(&state).expect("fallback returns an action");
@@ -15331,6 +15337,7 @@ mod tests {
             picks: Some(Vec::new()),
             can_keep_rest: false,
             announcer_election: None,
+            announcement_repair: None,
         };
 
         let action = fallback_action_default(&state).expect("fallback returns an action");

@@ -1738,6 +1738,7 @@
       "labelConfirm": "Bestätigen ({{selected}}/{{count}})"
     },
     "sacrifice": {
+      "subtitleRange": "Wähle {{min}} bis {{max}} bleibende Karten zum Opfern",
       "title": "Opfern",
       "subtitle_one": "Wähle {{count}} bleibende Karte zum Opfern",
       "subtitle_other": "Wähle {{count}} bleibende Karten zum Opfern"
@@ -1849,7 +1850,8 @@
     },
     "spellCopyOrder": {
       "title": "Kopien ordnen",
-      "subtitle": "Wähle den Zauberspruch, dessen Kopie als Nächstes auf den Stapel kommt"
+      "subtitle": "Wähle den Zauberspruch oder die Fähigkeit, deren Kopie als Nächstes auf den Stapel kommt",
+      "unknownEntry": "Zauberspruch oder Fähigkeit"
     },
     "memberOrder": {
       "title": "Karten sortieren",
@@ -2542,6 +2544,10 @@
     "dontAskAgainForSameCard": "Diese Entscheidung für jede Kopie dieser Karte in diesem Spiel verwenden"
   },
   "keywordDetail": {
+    "protectionOr": " oder ",
+    "protectionYouControl": "{{quality}}, die du kontrollierst",
+    "protectionOpponentsControl": "{{quality}}, die deine Gegner kontrollieren",
+    "protectionFrom": "vor {{quality}}",
     "selfManaCost": "seine Manakosten",
     "selfManaValue": "sein Manawert",
     "manaCostReduced": "seine Manakosten, verringert um {{reduction}}",

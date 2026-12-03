@@ -26,7 +26,7 @@ use crate::types::ability::{
 use crate::types::keywords::{
     normalize_bands_with_other_quality, BloodthirstValue, BuybackCost, CyclingCost, DisguiseCost,
     EmbalmCost, EmergeCost, EntwineCost, EscapeCost, EternalizeCost, FlashbackCost, Keyword,
-    ReplicateCost, ReplicateEnergy, WardCost,
+    ProtectionTarget, ReplicateCost, ReplicateEnergy, WardCost,
 };
 use crate::types::mana::{ManaCost, ManaCostShard};
 use crate::types::text_grammar::craft_materials_from_typed_filter;
@@ -2383,6 +2383,15 @@ pub(crate) fn parse_keyword_line_core(text: &str) -> Option<(Keyword, &str)> {
     if matches!(parsed, Keyword::Unknown(_)) {
         return None;
     }
+    // CR 702.16a: `Keyword::from_str` keeps a protection quality it cannot type
+    // as `CardType(raw)`; lower the typed noun phrases among them here, the one
+    // site the printed keyword line, the keyword map and every granted keyword
+    // fragment pass through.
+    if let Keyword::Protection(ProtectionTarget::CardType(raw)) = &parsed {
+        if let Some(lowered) = super::oracle_target::lower_protection_card_type(raw) {
+            return Some((Keyword::Protection(lowered), unconsumed));
+        }
+    }
     Some((parsed, unconsumed))
 }
 
@@ -3078,13 +3087,19 @@ fn format_cumulative_upkeep_cost(cost: &AbilityCost) -> String {
         AbilityCost::Sacrifice(cost) => {
             let subject = format_sacrifice_subject(&cost.target);
             match &cost.requirement {
-                SacrificeRequirement::Count { count } => {
+                SacrificeRequirement::ObjectCount {
+                    bounds: crate::types::ability::CostObjectCount::Exactly { count },
+                } => {
                     if *count == 1 {
                         format!("Sacrifice a {subject}")
                     } else {
                         format!("Sacrifice {count} {subject}s")
                     }
                 }
+                SacrificeRequirement::ObjectCount {
+                    bounds: bounds @ crate::types::ability::CostObjectCount::AtLeast { .. },
+                } => format!("Sacrifice at least {} {subject}s", bounds.min_count()),
+                SacrificeRequirement::Variable => format!("Sacrifice any number of {subject}s"),
                 SacrificeRequirement::Aggregate { value, .. } => {
                     format!("Sacrifice {subject} with total power {value} or greater")
                 }

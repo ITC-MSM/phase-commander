@@ -1738,6 +1738,7 @@
       "labelConfirm": "Potwierdź ({{selected}}/{{count}})"
     },
     "sacrifice": {
+      "subtitleRange": "Wybierz od {{min}} do {{max}} trwałych do poświęcenia",
       "title": "Poświęć",
       "subtitle_one": "Wybierz {{count}} trwałego do poświęcenia",
       "subtitle_other": "Wybierz {{count}} trwałych do poświęcenia"
@@ -1849,7 +1850,8 @@
     },
     "spellCopyOrder": {
       "title": "Ustal kolejność kopii",
-      "subtitle": "Wybierz czar, którego kopia trafi teraz na stos"
+      "subtitle": "Wybierz czar lub zdolność, której kopia trafi teraz na stos",
+      "unknownEntry": "Czar lub zdolność"
     },
     "memberOrder": {
       "title": "Ustal kolejność kart",
@@ -2542,6 +2544,10 @@
     "dontAskAgainForSameCard": "Użyj tego wyboru dla każdej kopii tej karty w tej grze"
   },
   "keywordDetail": {
+    "protectionOr": " lub ",
+    "protectionYouControl": "{{quality}} pod twoją kontrolą",
+    "protectionOpponentsControl": "{{quality}} pod kontrolą twoich przeciwników",
+    "protectionFrom": "przed {{quality}}",
     "selfManaCost": "jego koszt many",
     "selfManaValue": "jego wartość many",
     "manaCostReduced": "jego koszt many zmniejszony o {{reduction}}",

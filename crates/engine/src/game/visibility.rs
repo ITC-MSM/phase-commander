@@ -2030,9 +2030,11 @@ fn filter_state_for_scope(state: &GameState, viewer: Option<PlayerId>) -> GameSt
     filtered.next_delayed_trigger_instance = 0;
     filtered.next_resolution_cast_offer_id = 0;
     filtered.next_damage_delivery_owner_id = 0;
+    filtered.next_attach_operation_id = 0;
     filtered.pending_trigger_firing = None;
     filtered.stack_trigger_firings.clear();
     filtered.resolving_trigger_firing = None;
+    filtered.resolving_stack_metadata = None;
     // CR 400.2 + CR 401.2: trigger-limit ledgers and the batched zone-change replay
     // guard are rules-execution authority keyed by stable ObjectIds (position handles
     // once hidden), and their occurrences can name a printed card. No viewer consumer
@@ -3965,6 +3967,18 @@ fn filter_state_for_scope(state: &GameState, viewer: Option<PlayerId>) -> GameSt
             pool.registered_planar_deck = Arc::new(Vec::new());
             pool.registered_scheme_deck = Arc::new(Vec::new());
             pool.current_scheme_deck = Arc::new(Vec::new());
+            pool.registered_attraction_deck = Arc::default();
+            pool.registered_contraption_deck = Arc::default();
+            // CR 103.2d: constructed players reveal the full registration. Limited players
+            // reveal only their chosen sheets, which remain on the player.
+            if state.format_config.format.uses_limited_construction()
+                || (Some(pool.player) != viewer
+                    && !state.players.iter().any(|player| {
+                        player.id == pool.player && !player.sticker_sheets.is_empty()
+                    }))
+            {
+                pool.registered_sticker_sheets = None;
+            }
             // CR 400.2 + CR 100.4: the record names this seat's library and sideboard
             // cards, so it leaves with the lists it annotates.
             pool.printings = DisplayOnly::new(None);
@@ -4153,7 +4167,40 @@ fn filter_state_for_scope(state: &GameState, viewer: Option<PlayerId>) -> GameSt
         object.display_visible_to_viewer = object.name != HIDDEN_CARD_NAME;
     }
 
+    filtered.card_back_seats = DisplayOnly::new(project_card_back_seats(&filtered));
     filtered
+}
+
+/// Views reference seat metadata directly so unchanged back assignments can be
+/// retained independently of changing interaction and derived-view fields.
+fn project_card_back_seats(state: &GameState) -> Option<BTreeMap<ObjectId, PlayerId>> {
+    let sleeved: HashSet<_> = state
+        .players
+        .iter()
+        .filter(|player| player.sleeve.get().is_some())
+        .map(|player| player.id)
+        .collect();
+    if sleeved.is_empty() {
+        return None;
+    }
+    let shared_library = state.shared_zone_holder(Zone::Library).is_some();
+    let shared_graveyard = state.shared_zone_holder(Zone::Graveyard).is_some();
+    let seats: BTreeMap<_, _> = state
+        .objects
+        .iter()
+        .filter_map(|(id, object)| {
+            if (object.zone == Zone::Library
+                && (shared_library || !object.display_visible_to_viewer))
+                || (object.zone == Zone::Graveyard && shared_graveyard)
+            {
+                return None;
+            }
+            sleeved
+                .contains(&object.owner)
+                .then_some((*id, object.owner))
+        })
+        .collect();
+    (!seats.is_empty()).then_some(seats)
 }
 
 /// CR 401.2 + CR 401.4: Break the identity-to-position link in a hidden ordered
@@ -5982,6 +6029,7 @@ fn redact_lki_snapshot(snapshot: &mut crate::types::game_state::LKISnapshot) {
 }
 
 fn redact_zone_change_record(record: &mut crate::types::game_state::ZoneChangeRecord) {
+    record.library_pile_seat = Default::default();
     record.name = HIDDEN_CARD_NAME.to_string();
     record.core_types.clear();
     record.subtypes.clear();
@@ -9578,6 +9626,8 @@ mod tests {
             additional_cost_flow: None,
             deferred_required_additional_cost: None,
             additional_cost_queue: Vec::new(),
+            additional_cost_prompt: None,
+            paying_additional_cost: None,
             additional_cost_source: crate::types::game_state::SpellCostSource::Other,
             additional_cost_payment_mode: None,
             deferred_modal_choice: None,
@@ -13057,6 +13107,7 @@ mod tests {
             is_combat: true,
             excess: 0,
             source_incarnation: None,
+            target_incarnation: None,
         };
         let mut state = GameState::new_two_player(42);
         state.waiting_for = WaitingFor::TriggerTargetSelection {

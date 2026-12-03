@@ -16,8 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::ability::ControllerRef;
 use super::ability::{
     AbilityCost, ActivationRestriction, CardSelectionMode, Comparator, CostObjectCount,
-    CostReduction, FilterProp, QuantityExpr, SacrificeRequirement, TargetFilter, TypeFilter,
-    TypedFilter,
+    CostReduction, FilterProp, QuantityExpr, TargetFilter, TypeFilter, TypedFilter,
 };
 use super::card_type::CoreType;
 use super::counter::{parse_counter_type, CounterType};
@@ -445,13 +444,7 @@ pub fn is_ability_cost_supported_for_morph(cost: &AbilityCost) -> bool {
         // turn-face-up flow has no X choice for non-mana counts), so a symbolic
         // reveal count is unsupported rather than read as 0.
         AbilityCost::Reveal { count, .. } => matches!(count, QuantityExpr::Fixed { .. }),
-        AbilityCost::Sacrifice(cost) => {
-            // `u32::MAX` is the parser sentinel for "X" / "any number of".
-            matches!(
-                cost.requirement,
-                SacrificeRequirement::Count { count } if count != u32::MAX
-            )
-        }
+        AbilityCost::Sacrifice(cost) => cost.requirement.fixed_count().is_some(),
         AbilityCost::Mana { .. } => true,
         AbilityCost::ManaDynamic { .. }
         | AbilityCost::Tap
@@ -4038,6 +4031,41 @@ fn parse_hexproof_filter(s: &str) -> HexproofFilter {
     }
 }
 
+/// CR 702.16a + CR 205.2 + CR 205.3: whether the engine can match a
+/// `ProtectionTarget::CardType(quality)` string. The matcher
+/// (`game::keywords::matching_card_type_quality`) accepts a core-type word or a
+/// subtype that `parse_subtype` consumes fully, and nothing else; the parser's
+/// lowering (`lower_protection_card_type`) and the coverage fence
+/// (`keyword_is_inert_protection_grant`) read this one predicate so neither
+/// drifts from the matcher's two acceptance paths.
+pub fn protection_card_type_is_satisfiable(quality: &str) -> bool {
+    const CORE_TYPE_WORDS: [&str; 14] = [
+        "artifact",
+        "artifacts",
+        "creature",
+        "creatures",
+        "enchantment",
+        "enchantments",
+        "instant",
+        "instants",
+        "sorcery",
+        "sorceries",
+        "planeswalker",
+        "planeswalkers",
+        "land",
+        "lands",
+    ];
+    if CORE_TYPE_WORDS
+        .iter()
+        .any(|word| quality.eq_ignore_ascii_case(word))
+    {
+        return true;
+    }
+    let lowered = quality.to_ascii_lowercase();
+    super::text_grammar::parse_subtype(&lowered)
+        .is_some_and(|(_, consumed)| consumed == lowered.len())
+}
+
 pub fn parse_protection_target(s: &str) -> ProtectionTarget {
     // Lookup table on an atomic quality string (not Oracle-text dispatch) — the
     // caller has already isolated the quality token from "protection from X".
@@ -7032,14 +7060,18 @@ mod tests {
                 },
             }
         ));
-        let sacrifice = |count| {
+        let sacrifice = |requirement| {
             AbilityCost::Sacrifice(crate::types::ability::SacrificeCost::new(
                 TargetFilter::Any,
-                crate::types::ability::SacrificeRequirement::Count { count },
+                requirement,
             ))
         };
-        assert!(is_ability_cost_supported_for_morph(&sacrifice(1)));
-        assert!(!is_ability_cost_supported_for_morph(&sacrifice(u32::MAX)));
+        assert!(is_ability_cost_supported_for_morph(&sacrifice(
+            crate::types::ability::SacrificeRequirement::count(1)
+        )));
+        assert!(!is_ability_cost_supported_for_morph(&sacrifice(
+            crate::types::ability::SacrificeRequirement::Variable
+        )));
     }
 
     /// Classifies every `Keyword` variant as payload-bearing (`Some(name)`) or

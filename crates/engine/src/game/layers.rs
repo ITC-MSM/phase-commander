@@ -336,6 +336,38 @@ fn subtype_set_of(subtype: &str) -> SubtypeSet {
     noncreature_subtype_set(subtype).unwrap_or(SubtypeSet::Creature)
 }
 
+/// CR 702.73a + CR 613.3: A Changeling CDA has already applied in layer 4.
+/// Expand keyword-only grants, but don't undo a type replacement after a CDA.
+fn apply_changeling_keyword_fixup(state: &mut GameState, ids: impl IntoIterator<Item = ObjectId>) {
+    let all_types = &state.all_creature_types;
+    if all_types.is_empty() {
+        return;
+    }
+    for id in ids {
+        let needs_fixup = state.objects.get(&id).is_some_and(|obj| {
+            // CR 205.3d + CR 205.3m: The derived types must still own the creature set.
+            obj.has_keyword(&Keyword::Changeling)
+                && obj.card_types.core_types.iter().any(|core_type| {
+                    core_type_subtype_set(*core_type) == Some(SubtypeSet::Creature)
+                })
+                && !obj.static_definitions.iter_all().any(|def| {
+                    def.characteristic_defining
+                        && def
+                            .modifications
+                            .contains(&ContinuousModification::AddAllCreatureTypes)
+                })
+        });
+        if needs_fixup {
+            let obj = state.objects.get_mut(&id).expect("Changeling still exists");
+            for subtype in all_types {
+                if !obj.card_types.subtypes.contains(subtype) {
+                    obj.card_types.subtypes.push(subtype.clone());
+                }
+            }
+        }
+    }
+}
+
 // CR 205.3c: Each subtype is correlated to its appropriate card type.
 /// CR 205.1a + CR 205.3d: Whether a subtype correlates to at least one of the
 /// given core types - i.e. whether it survives a card-type replacement or
@@ -4241,32 +4273,7 @@ fn derive_layer_characteristics(state: &mut GameState) -> Vec<ObjectId> {
         }
     }
 
-    // CR 702.73a: Changeling — object has all creature types.
-    // Step 3b: Changeling post-fixup — if Changeling was granted via AddKeyword
-    // in Layer 6 (Ability), the CDA in Layer 4 (Type) was already processed.
-    // Expand creature types for any object that now has Changeling but wasn't
-    // covered by its own CDA static definition.
-    if !state.all_creature_types.is_empty() {
-        for &id in &bf_ids {
-            let has_changeling = state.objects.get(&id).is_some_and(|o| {
-                // CR 205.3d/m: the derived types must still own the creature set.
-                o.has_keyword(&Keyword::Changeling)
-                    && o.card_types.core_types.iter().any(|core_type| {
-                        core_type_subtype_set(*core_type) == Some(SubtypeSet::Creature)
-                    })
-            });
-            if has_changeling {
-                let all_types = state.all_creature_types.clone();
-                if let Some(obj) = state.objects.get_mut(&id) {
-                    for subtype in &all_types {
-                        if !obj.card_types.subtypes.iter().any(|s| s == subtype) {
-                            obj.card_types.subtypes.push(subtype.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    apply_changeling_keyword_fixup(state, bf_ids.iter().copied());
 
     // CR 122.1b + CR 613.1f: Keyword counters grant their keyword at layer 6.
     // The CR enumerates the keyword counters a permanent can gain a keyword from:
@@ -5022,7 +5029,7 @@ fn quantity_ref_reads_zone(qty: &QuantityRef, zone: Zone) -> bool {
         | QuantityRef::ObjectTypelineComponentCount { .. }
         | QuantityRef::ManaSymbolsInManaCost { .. }
         | QuantityRef::SelfManaValue
-        | QuantityRef::CardsExiledBySource
+        | QuantityRef::CardsExiledBySource { .. }
         | QuantityRef::ExiledCardPower { .. }
         | QuantityRef::TrackedSetSize
         | QuantityRef::FilteredTrackedSetSize { .. }
@@ -5439,7 +5446,7 @@ fn quantity_ref_reads_life(qty: &QuantityRef) -> bool {
         | QuantityRef::SelfManaValue
         | QuantityRef::TargetZoneCardCount { .. }
         | QuantityRef::Devotion { .. }
-        | QuantityRef::CardsExiledBySource
+        | QuantityRef::CardsExiledBySource { .. }
         | QuantityRef::DeployedBossCount
         | QuantityRef::ExiledCardPower { .. }
         | QuantityRef::BasicLandTypeCount { .. }
@@ -7978,29 +7985,7 @@ fn apply_layers_incremental(
         }
     }
 
-    // CR 702.73a: Changeling — entered object gains all creature types if it now
-    // has Changeling but no CDA covered it.
-    if !state.all_creature_types.is_empty() {
-        for &id in &recipient_ids {
-            let has_changeling = state.objects.get(&id).is_some_and(|o| {
-                // CR 205.3d/m: the derived types must still own the creature set.
-                o.has_keyword(&Keyword::Changeling)
-                    && o.card_types.core_types.iter().any(|core_type| {
-                        core_type_subtype_set(*core_type) == Some(SubtypeSet::Creature)
-                    })
-            });
-            if has_changeling {
-                let all_types = state.all_creature_types.clone();
-                if let Some(obj) = state.objects.get_mut(&id) {
-                    for subtype in &all_types {
-                        if !obj.card_types.subtypes.iter().any(|s| s == subtype) {
-                            obj.card_types.subtypes.push(subtype.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    apply_changeling_keyword_fixup(state, recipient_ids.iter().copied());
 
     // CR 122.1b + CR 613.1f: Keyword counters grant their keyword (Layer 6).
     // CR 306.5c: loyalty re-derives from loyalty counters. Per-entered fixups
@@ -10330,6 +10315,7 @@ pub(crate) fn resolved_duration_begins(
     source_id: ObjectId,
     affected: &TargetFilter,
     bindings: TransientContinuousEffectBindings,
+    source_incarnation: Option<u64>,
 ) -> bool {
     match duration {
         Duration::ForAsLongAs { condition } => bound_state_duration_holds(
@@ -10339,6 +10325,15 @@ pub(crate) fn resolved_duration_begins(
             source_id,
             state_duration_subject(state, bindings, affected),
         ),
+        // CR 400.7 + CR 611.2b: a returned host is a new object and cannot
+        // start the original object's presence-bound duration.
+        Duration::WhileHostOnBattlefield
+            if source_incarnation.is_some_and(|incarnation| {
+                !ObjectIncarnationRef::of(source_id, incarnation).is_current(state)
+            }) =>
+        {
+            false
+        }
         other => host_bound_duration_holds(state, other, source_id, controller),
     }
 }
@@ -16121,6 +16116,143 @@ mod tests {
                  conservatism"
             );
         }
+    }
+
+    /// CR 611.3a + CR 613.4c: a static whose magnitude is a population relative to
+    /// the RECIPIENT's characteristics — Coat of Arms's "each creature gets +1/+1
+    /// for each other creature that shares a creature type with it" (`ObjectCount`
+    /// over `Typed[Creature] + Another + SharesQuality[CreatureType, ParentTarget]`)
+    /// — must escalate the incremental flush when a same-type creature enters, so
+    /// every pre-existing creature's power/toughness is re-derived (issue #11693).
+    /// A non-sharing entrant keeps the incremental arm. This is the `Characteristics`
+    /// counterpart to the `PopulationIdentity` Rat Colony fixture above: `Another`
+    /// alone is answered by the source-only probe, but `SharesQuality[ParentTarget]`
+    /// needs a recipient binding the source-only `ctx` cannot supply.
+    #[test]
+    fn coat_of_arms_escalates_for_a_same_type_entrant_and_updates_existing_creatures() {
+        use crate::types::ability::{
+            FilterProp, QuantityRef, SharedQuality, SharedQualityRelation, TargetFilter,
+            TypeFilter, TypedFilter,
+        };
+
+        let mut state = setup();
+        let player = P0;
+        // CR 205.3m: `SharesQuality[CreatureType]` reads the shared type from the
+        // known creature-type vocabulary, seeded at deck load; mirror that here.
+        state.all_creature_types.push("Insect".to_string());
+        state.all_creature_types.push("Bear".to_string());
+
+        // Coat of Arms source: a non-creature permanent carrying the static.
+        let coat = create_object(
+            &mut state,
+            CardId(0),
+            player,
+            "Coat of Arms".to_string(),
+            Zone::Battlefield,
+        );
+        let magnitude = QuantityExpr::Ref {
+            qty: QuantityRef::ObjectCount {
+                filter: TargetFilter::Typed(TypedFilter {
+                    type_filters: vec![TypeFilter::Creature],
+                    controller: None,
+                    properties: vec![
+                        FilterProp::Another,
+                        FilterProp::SharesQuality {
+                            quality: SharedQuality::CreatureType,
+                            reference: Some(Box::new(TargetFilter::ParentTarget)),
+                            relation: SharedQualityRelation::Shares,
+                        },
+                    ],
+                }),
+            },
+        };
+        {
+            let ts = state.next_timestamp();
+            let obj = state.objects.get_mut(&coat).unwrap();
+            obj.timestamp = ts;
+            obj.static_definitions.push(
+                StaticDefinition::continuous()
+                    .affected(TargetFilter::Typed(TypedFilter::creature()))
+                    .modifications(vec![
+                        ContinuousModification::AddDynamicPower {
+                            value: magnitude.clone(),
+                        },
+                        ContinuousModification::AddDynamicToughness { value: magnitude },
+                    ]),
+            );
+        }
+
+        // A 1/1 Insect joins the battlefield and the counted population.
+        let make_insect = |state: &mut GameState, name: &str| {
+            let id = make_creature(state, name, 1, 1, player);
+            let obj = state.objects.get_mut(&id).unwrap();
+            obj.card_types.subtypes.push("Insect".to_string());
+            obj.base_card_types = obj.card_types.clone();
+            id
+        };
+        let first = make_insect(&mut state, "Insect 1");
+        let second = make_insect(&mut state, "Insect 2");
+
+        evaluate_layers(&mut state);
+        for &id in &[first, second] {
+            assert_eq!(
+                (state.objects[&id].power, state.objects[&id].toughness),
+                (Some(2), Some(2)),
+                "1 base + 1 other Insect"
+            );
+        }
+
+        // A THIRD Insect enters: every Insect's count rises to 2 others. The
+        // pre-existing two must move with it, not keep their earlier value.
+        let third = make_insect(&mut state, "Insect 3");
+        state.layers_dirty = LayersDirty::EnteredObjects([third].into());
+        crate::game::perf_counters::reset();
+        flush_layers(&mut state);
+        let counters = crate::game::perf_counters::snapshot();
+        assert_eq!(
+            (counters.layers_incremental, counters.layers_escalated),
+            (0, 1),
+            "a same-type entrant MUST escalate: it changes every Insect's magnitude"
+        );
+        for &id in &[first, second, third] {
+            assert_eq!(
+                (state.objects[&id].power, state.objects[&id].toughness),
+                (Some(3), Some(3)),
+                "1 base + 2 other Insects — the pre-existing creatures must not keep \
+                 stale power/toughness"
+            );
+        }
+
+        // A non-sharing entrant (a Bear with no other Bear) joins no Insect's
+        // population: the flush stays incremental and the Insects keep 3/3.
+        // The Bear subtype lets it share a type with itself, so this also checks
+        // that `Another` keeps the entrant from counting itself.
+        let bear = make_creature(&mut state, "Grizzly Bears", 2, 2, player);
+        {
+            let obj = state.objects.get_mut(&bear).unwrap();
+            obj.card_types.subtypes.push("Bear".to_string());
+            obj.base_card_types = obj.card_types.clone();
+        }
+        state.layers_dirty = LayersDirty::EnteredObjects([bear].into());
+        crate::game::perf_counters::reset();
+        flush_layers(&mut state);
+        let counters = crate::game::perf_counters::snapshot();
+        assert_eq!(
+            (counters.layers_incremental, counters.layers_escalated),
+            (1, 0),
+            "a non-sharing entrant must NOT escalate a board of recipient-relative counts"
+        );
+        for &id in &[first, second, third] {
+            assert_eq!(
+                (state.objects[&id].power, state.objects[&id].toughness),
+                (Some(3), Some(3))
+            );
+        }
+        assert_eq!(
+            (state.objects[&bear].power, state.objects[&bear].toughness),
+            (Some(2), Some(2)),
+            "no OTHER creature shares a type with the Bear, so Coat of Arms gives it +0/+0"
+        );
     }
 
     /// A permanent carrying the Beanstalk Giant / Ashaya CDA: "This creature's

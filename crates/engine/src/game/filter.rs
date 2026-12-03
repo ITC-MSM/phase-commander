@@ -1749,7 +1749,7 @@ impl<'a> FilterContext<'a> {
     /// Rebind the per-object recipient for one nested evaluation — the object a
     /// shared-quality reference population is relative to. Takes `&self` and
     /// returns a fresh value; the caller's context is untouched.
-    fn with_recipient(&self, recipient: ObjectId) -> FilterContext<'a> {
+    pub(crate) fn with_recipient(&self, recipient: ObjectId) -> FilterContext<'a> {
         FilterContext {
             recipient_id: Some(recipient),
             ..*self
@@ -3663,7 +3663,7 @@ fn quantity_ref_contains_input(
         | QuantityRef::SelfManaValue
         | QuantityRef::TargetZoneCardCount { .. }
         | QuantityRef::Devotion { .. }
-        | QuantityRef::CardsExiledBySource
+        | QuantityRef::CardsExiledBySource { .. }
         | QuantityRef::DeployedBossCount
         | QuantityRef::ExiledCardPower { .. }
         | QuantityRef::BasicLandTypeCount { .. }
@@ -5041,6 +5041,32 @@ pub(crate) fn matches_stack_target_filter(
     else {
         return false;
     };
+    matches_stack_entry_filter(state, entry, filter, ctx)
+}
+
+/// CR 608.2h + CR 608.2n: Snapshot pending entries in stack order. The engine
+/// holds the resolving entry separately through its final part. A pending firing
+/// from the same permanent is a distinct entry and remains eligible.
+pub(crate) fn matching_pending_stack_entry_ids(
+    state: &GameState,
+    filter: &TargetFilter,
+    ctx: &FilterContext<'_>,
+) -> Vec<ObjectId> {
+    state
+        .stack
+        .iter()
+        .filter(|entry| matches_stack_entry_filter(state, entry, filter, ctx))
+        .map(|entry| entry.id)
+        .collect()
+}
+
+fn matches_stack_entry_filter(
+    state: &GameState,
+    entry: &crate::types::game_state::StackEntry,
+    filter: &TargetFilter,
+    ctx: &FilterContext<'_>,
+) -> bool {
+    let stack_obj_id = entry.id;
     match filter {
         TargetFilter::Any => true,
         TargetFilter::StackSpell => matches!(&entry.kind, StackEntryKind::Spell { .. }),
@@ -5083,8 +5109,14 @@ pub(crate) fn matches_stack_target_filter(
                 return state.objects.contains_key(&stack_obj_id)
                     && matches_target_filter(state, stack_obj_id, filter, ctx);
             }
-            if !stack_entry_controller_matches(state, tf.controller.as_ref(), entry.controller, ctx)
-            {
+            // CR 112.2: A spell can change controllers after it is put on the stack.
+            let controller = match &entry.kind {
+                StackEntryKind::Spell { .. } => {
+                    crate::game::stack::stack_object_controller(state, entry)
+                }
+                _ => entry.controller,
+            };
+            if !stack_entry_controller_matches(state, tf.controller.as_ref(), controller, ctx) {
                 return false;
             }
             tf.properties.iter().all(|prop| match prop {
@@ -5104,6 +5136,8 @@ pub(crate) fn matches_stack_target_filter(
                     filter,
                     true,
                 ),
+                FilterProp::InZone { zone } => *zone == Zone::Stack,
+                FilterProp::InAnyZone { zones } => zones.contains(&Zone::Stack),
                 _ => {
                     state.objects.contains_key(&stack_obj_id)
                         && matches_target_filter(state, stack_obj_id, filter, ctx)
@@ -5112,13 +5146,11 @@ pub(crate) fn matches_stack_target_filter(
         }
         TargetFilter::Or { filters } => filters
             .iter()
-            .any(|inner| matches_stack_target_filter(state, stack_obj_id, inner, ctx)),
+            .any(|inner| matches_stack_entry_filter(state, entry, inner, ctx)),
         TargetFilter::And { filters } => filters
             .iter()
-            .all(|inner| matches_stack_target_filter(state, stack_obj_id, inner, ctx)),
-        TargetFilter::Not { filter } => {
-            !matches_stack_target_filter(state, stack_obj_id, filter, ctx)
-        }
+            .all(|inner| matches_stack_entry_filter(state, entry, inner, ctx)),
+        TargetFilter::Not { filter } => !matches_stack_entry_filter(state, entry, filter, ctx),
         _ => {
             state.objects.contains_key(&stack_obj_id)
                 && matches_target_filter(state, stack_obj_id, filter, ctx)
@@ -5823,6 +5855,24 @@ pub fn reset_token_entry_projection_work() {
     TOKEN_ENTRY_PROJECTION_WORK.with(|work| work.set(TokenEntryProjectionWork::default()));
 }
 
+// Test-support count of CR 614.12 battlefield-entry projections `for_battlefield_entry` starts to
+// build, each a state clone and a full layer pass. Thread-local like the token counters.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BATTLEFIELD_ENTRY_PROJECTION_BUILDS: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn battlefield_entry_projection_builds() -> usize {
+    BATTLEFIELD_ENTRY_PROJECTION_BUILDS.with(core::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_battlefield_entry_projection_builds() {
+    BATTLEFIELD_ENTRY_PROJECTION_BUILDS.with(|builds| builds.set(0));
+}
+
 // `exile_links` is crate-private; the link-store work counter is exposed beside the token one.
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::game::exile_links::{link_store_work, reset_link_store_work, LinkStoreWork};
@@ -5922,6 +5972,23 @@ impl BattlefieldEntrantProjection {
     /// `None` also when such a member has no entry record (not expected).
     pub(crate) fn for_proposed_entry(state: &GameState, event: &ProposedEvent) -> Option<Self> {
         let ProposedEvent::ZoneChange {
+            to: Zone::Battlefield,
+            with_entry_effect: Some(_),
+            ..
+        } = event
+        else {
+            return None;
+        };
+        #[cfg(test)]
+        PROPOSED_ENTRY_PROJECTION_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        Self::for_battlefield_entry(state, event)
+    }
+
+    /// CR 614.12 + CR 400.7 + CR 110.2a + CR 613.1: the entrant of a proposed battlefield entry as
+    /// it would exist on the battlefield, with any carried CR 611.2e effect; `None` as for
+    /// [`Self::for_proposed_entry`], minus the carried-effect requirement.
+    pub(crate) fn for_battlefield_entry(state: &GameState, event: &ProposedEvent) -> Option<Self> {
+        let ProposedEvent::ZoneChange {
             object_id,
             to: Zone::Battlefield,
             controller_override,
@@ -5930,15 +5997,15 @@ impl BattlefieldEntrantProjection {
             chain_referent,
             enter_as_copy,
             enter_with_choices,
-            with_entry_effect: Some(effect),
+            with_entry_effect,
             co_entrants,
             ..
         } = event
         else {
             return None;
         };
-        #[cfg(test)]
-        PROPOSED_ENTRY_PROJECTION_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        #[cfg(any(test, feature = "test-support"))]
+        BATTLEFIELD_ENTRY_PROJECTION_BUILDS.with(|builds| builds.set(builds.get() + 1));
         // CR 614.12 + CR 614.4: the continuous effects that "already exist" are those of the
         // board before the event; a member of this event delivered earlier is not on it.
         let pre_event = Self::pre_event_board(state, co_entrants.as_deref())?;
@@ -5958,7 +6025,7 @@ impl BattlefieldEntrantProjection {
             scratch,
             Some((&*pre_event, Some(origin))),
             *object_id,
-            Some(effect),
+            with_entry_effect.as_deref(),
         ))
     }
 
@@ -7336,6 +7403,24 @@ pub(crate) fn exit_lki_for_incarnation(
         .and_then(|history| history.get(&incarnation))
 }
 
+/// CR 400.7 + CR 608.2h: A pinned permanent reads its own battlefield
+/// characteristics or the exit snapshot of that exact incarnation.
+pub(crate) fn read_pinned_permanent<T>(
+    state: &GameState,
+    pin: crate::types::identifiers::ObjectIncarnationRef,
+    live: impl FnOnce(&GameObject) -> Option<T>,
+    departed: impl FnOnce(&LKISnapshot) -> Option<T>,
+) -> Option<T> {
+    if let Some(object) = state
+        .objects
+        .get(&pin.object_id)
+        .filter(|object| object.zone == Zone::Battlefield && object.incarnation == pin.incarnation)
+    {
+        return live(object);
+    }
+    exit_lki_for_incarnation(state, pin.object_id, pin.incarnation).and_then(departed)
+}
+
 /// CR 113.7a + CR 608.2h + CR 400.7: The activation-epoch sibling of
 /// [`source_subject_matches_filter`] — the live-or-exit read for a resolving
 /// stack ability that carries no trigger projection, only the source
@@ -7411,6 +7496,7 @@ fn matches_target_filter_on_lki_snapshot_with_incarnation(
         mana_value: lki.mana_value,
         controller: lki.controller,
         owner: lki.owner,
+        library_pile_seat: Default::default(),
         arrival: crate::types::game_state::ArrivalIdentity {
             owner: lki.owner,
             controller: lki.controller,
@@ -10884,7 +10970,7 @@ fn source_context_from_filter<'a>(
             read.convoked_creatures(),
         )
     } else {
-        let source_obj = state.objects.get(&source_id);
+        let source_obj = state.targeting_source_object(source_id);
         let lki = source_obj
             .map(GameObject::snapshot_public_characteristics)
             .or_else(|| state.lki_cache.get(&source_id).cloned())
@@ -11766,9 +11852,11 @@ pub(crate) fn owned_axis_admits(
 ) -> bool {
     match controller {
         ControllerRef::You => source.controller == Some(owner),
+        // CR 102.2 + CR 102.3: Opponents are on the other side of the game.
         ControllerRef::Opponent => {
-            source.controller.is_some()
-                && source.controller != Some(owner)
+            source
+                .controller
+                .is_some_and(|controller| super::topology::is_opponent(state, controller, owner))
                 && super::players::is_alive(state, owner)
         }
         ControllerRef::ScopedPlayer => {
@@ -28456,6 +28544,7 @@ mod tests {
             mana_value: 5,
             controller: PlayerId(0),
             owner: PlayerId(0),
+            library_pile_seat: Default::default(),
             arrival: crate::types::game_state::ArrivalIdentity {
                 owner: PlayerId(0),
                 controller: PlayerId(0),
@@ -31766,6 +31855,7 @@ mod entry_projection_tests {
             proposed,
             token_substitute: None,
             sacrifice_provenance: None,
+            destroy_provenance: None,
             candidates: Vec::new(),
             search_found_candidates: Vec::new(),
             ordering_peers: Vec::new(),
@@ -33047,6 +33137,44 @@ mod parser_oracle_trigger_tests {
 #[cfg(test)]
 mod cast_this_turn_face_tests {
     use super::*;
+
+    #[test]
+    fn pr_a_cast_this_turn_opponent_excludes_teammate() {
+        use crate::types::format::FormatConfig;
+        use crate::types::game_state::CastingVariant;
+        use crate::types::identifiers::CardId;
+
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        let opponent_cast = TargetFilter::Typed(TypedFilter {
+            properties: vec![FilterProp::CastThisTurn {
+                caster: ControllerRef::Opponent,
+            }],
+            ..Default::default()
+        });
+        let ctx = FilterContext::from_source_with_controller(ObjectId(0), PlayerId(0));
+        for (caster, expected) in [(PlayerId(2), true), (PlayerId(1), false)] {
+            let id = crate::game::zones::create_object(
+                &mut state,
+                CardId(1),
+                caster,
+                "Recorded spell".to_owned(),
+                Zone::Stack,
+            );
+            let record = crate::game::restrictions::spell_cast_record_for(
+                &state.objects[&id],
+                Zone::Hand,
+                CastingVariant::Normal,
+                false,
+            );
+            let occurrence =
+                crate::game::ledger::record_spell_cast(&mut state, caster, record).unwrap();
+            state.objects.get_mut(&id).unwrap().cast_occurrence = Some(occurrence);
+            assert_eq!(
+                matches_target_filter(&state, id, &opponent_cast, &ctx),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn cast_provenance_is_unknown_for_bare_faces_even_under_negation() {
