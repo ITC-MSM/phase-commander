@@ -882,7 +882,7 @@ fn cost_x_sibling_slot_still_unbound(def: &crate::types::ability::AbilityDefinit
             // Carry no `QuantityExpr`. Exhaustive on purpose: a future constraint that carries
             // one must be handled here or the build breaks — it cannot silently fabricate.
             TargetSelectionConstraint::DifferentTargetPlayers
-            | TargetSelectionConstraint::DifferentObjectControllers
+            | TargetSelectionConstraint::ObjectControllers { relation: _ }
             | TargetSelectionConstraint::SameZoneOwner { .. } => {}
         }
     }
@@ -4836,6 +4836,29 @@ fn rebind_dealer_anaphor_to_triggering_source(ability: &mut AbilityDefinition) {
         }
         node = link.sub_ability.as_deref_mut();
     }
+}
+
+/// CR 509.3a + CR 603.7b + CR 608.2c: In a delayed "whenever a creature
+/// blocks this turn" payload, the possessive "its controller" names the
+/// creature that caused the firing, not the spell's destroyed target. The
+/// ordinary delayed-body anaphor lowering has no announced parent target for
+/// this spell clause, so it conservatively emits `ParentTargetController`.
+/// Rebind that player reference to the per-firing blocker before the delayed
+/// trigger is installed. `TriggeringSourceController` is resolved from each
+/// `BlockersDeclared` event and therefore remains correct even when the first
+/// clause destroyed a different creature.
+pub(crate) fn rebind_delayed_block_controller(ability: &mut AbilityDefinition) {
+    let _ = crate::types::ability_visit::effects_mut::visit_ability_def(ability, &mut |effect| {
+        if let Some(target) = effect.target_filter_mut() {
+            if matches!(
+                target,
+                TargetFilter::ParentTargetController | TargetFilter::TriggeringSpellController
+            ) {
+                *target = TargetFilter::TriggeringSourceController;
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    });
 }
 
 fn rebind_parent_target_controller_in_effect(effect: &mut Effect) {
