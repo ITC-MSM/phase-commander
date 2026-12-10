@@ -70,7 +70,7 @@ use super::engine::{apply_for_seat_with_mode, PublicFinalizeMode};
 use super::engine::{EngineError, PriorityAnnouncementFacadeAccess, PriorityPrincipal};
 use super::filter::object_has_no_abilities;
 use super::functioning_abilities::{active_static_definitions, static_kind_present};
-use super::game_object::{GameObject, PreparedState, PrototypeFormState};
+use super::game_object::{GameObject, ObjectIncarnationRefExt, PreparedState, PrototypeFormState};
 use super::layers::remove_core_type;
 use super::mana_payment;
 use super::mana_sources::ManualManaAbilityScope;
@@ -1082,9 +1082,11 @@ impl PriorityCastProbe {
             match step {
                 FilterLandRouteStep::Producer(producer) => {
                     let mut children = Vec::new();
-                    for after_producer in
-                        exact_mana_ability_successors(self.state.clone(), self.player, &producer)
-                    {
+                    for after_producer in exact_cast_payment_mana_successors(
+                        self.state.clone(),
+                        self.player,
+                        &producer,
+                    ) {
                         for filter in
                             route_filter_selections(&after_producer, self.player, &producer)
                         {
@@ -16834,9 +16836,15 @@ impl<'a> SpellCostView<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static SPELL_COST_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of detached spell projections on the current thread.
+#[cfg(feature = "test-support")]
+pub fn spell_cost_projections() -> usize {
+    SPELL_COST_PROJECTIONS.with(std::cell::Cell::get)
 }
 
 /// CR 601.2a + CR 601.2f: Read characteristics from a detached state in which
@@ -16853,7 +16861,7 @@ fn project_spell_on_stack(
     } else {
         object.zone
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     SPELL_COST_PROJECTIONS.with(|count| count.set(count.get() + 1));
     let mut projected = Box::new(state.clone());
     let mut events = Vec::new();
@@ -25087,7 +25095,11 @@ fn cast_offer_needs_target_projection(
         && (obj.controller != player
             || obj.zone == Zone::Battlefield
             || obj.face_down
-            || !state.transient_continuous_effects.is_empty()
+            || obj.cast_changes_own_targeting_characteristics()
+            || state
+                .transient_continuous_effects
+                .iter()
+                .any(|effect| !transient_preserves_cast_offer_targets(state, obj.id, effect))
             || static_kind_present(state, StaticModeKind::CantBeTargeted)
             || static_kind_present(state, StaticModeKind::IgnoreHexproof)
             || super::layers::static_layer_dependency_for_zone_transition(
@@ -25097,6 +25109,109 @@ fn cast_offer_needs_target_projection(
                 Zone::Stack,
             )
             || reads_transition())
+}
+
+/// CR 611.2a + CR 611.2c: The admitted characteristic changes have fixed
+/// battlefield recipients and a duration that survives the proposed move.
+fn transient_preserves_cast_offer_targets(
+    state: &GameState,
+    moved_card: ObjectId,
+    effect: &TransientContinuousEffect,
+) -> bool {
+    use ContinuousModification::*;
+
+    let stays_on_battlefield = |id| {
+        id != moved_card
+            && state
+                .objects
+                .get(&id)
+                .is_some_and(|object| object.zone == Zone::Battlefield)
+    };
+    // Generic-effect resolution checks conditions before installation and
+    // clears them from the installed definition. Keep this guard defensive
+    // for any producer that installs a live condition.
+    effect.condition.is_none()
+        && effect.modifications.iter().all(|modification| match modification {
+            // CR 613.1f: An activated ability appended to a stationary
+            // permanent does not change the target query.
+            GrantAbility { definition } => {
+                definition.kind == AbilityKind::Activated
+                    && matches!(effect.duration, Duration::UntilHostLeavesPlay)
+                    && stays_on_battlefield(effect.source_id)
+                    && matches!(effect.affected, TargetFilter::SpecificObject { id } if stays_on_battlefield(id))
+            }
+            // CR 400.7: Only the bound battlefield incarnation loses the
+            // keywords. The flushed view already reflects that removal.
+            RemoveKeyword { keyword } => {
+                matches!(keyword, Keyword::Hexproof | Keyword::Indestructible)
+                    && matches!(effect.duration, Duration::UntilEndOfTurn)
+                    && matches!(effect.affected, TargetFilter::SpecificObject { id }
+                        if stays_on_battlefield(id)
+                            && effect.affected_recipient.is_some_and(|recipient|
+                                recipient.object_id == id && recipient.is_current(state)))
+            }
+            // CR 119.7: This rule affects life gain, independently of targets.
+            AddStaticMode { mode } => {
+                matches!(mode, StaticMode::CantGainLife)
+                    && matches!(effect.affected, TargetFilter::SpecificPlayer { .. })
+            }
+            CopyValues { .. }
+            | CopyChosen
+            | SetName { .. }
+            | SetTextName { .. }
+            | SubstituteTextWord { .. }
+            | AddPower { .. }
+            | AddToughness { .. }
+            | SetPower { .. }
+            | SetToughness { .. }
+            | AddKeyword { .. }
+            | GrantAllActivatedAbilitiesOf { .. }
+            | GrantAllTriggeredAbilitiesOf { .. }
+            | GrantTrigger { .. }
+            | GrantReplacement { .. }
+            | RemoveAllAbilities
+            | AddType { .. }
+            | RemoveType { .. }
+            | AddSubtype { .. }
+            | RemoveSubtype { .. }
+            | SetCardTypes { .. }
+            | RemoveAllSubtypes { .. }
+            | SetDynamicPower { .. }
+            | SetDynamicToughness { .. }
+            | SetPowerDynamic { .. }
+            | SetToughnessDynamic { .. }
+            | AddDynamicPower { .. }
+            | AddDynamicToughness { .. }
+            | AddDynamicKeyword { .. }
+            | AddKeywordWithDerivedCost { .. }
+            | AddAllCreatureTypes
+            | AddAllBasicLandTypes
+            | AddAllLandTypes
+            | AddChosenSubtype { .. }
+            | AddChosenColor { .. }
+            | RemoveChosenKeyword
+            | AddChosenKeyword
+            | SetColor { .. }
+            | AddColor { .. }
+            | GrantStaticAbility { .. }
+            | SwitchPowerToughness
+            | AssignDamageFromToughness
+            | AssignDamageAsThoughUnblocked
+            | AssignNoCombatDamage
+            | ChangeController
+            | ChangeControllerToDesignation { .. }
+            | SetBasicLandType { .. }
+            | SetChosenBasicLandType
+            | SetChosenName
+            | RetainPrintedTriggerFromSource { .. }
+            | RetainPrintedAbilityFromSource { .. }
+            | RetainAllOtherAbilitiesFromSource
+            | AddSupertype { .. }
+            | RemoveSupertype { .. }
+            | AddCounterOnEnter { .. }
+            | SetStartingLoyalty { .. }
+            | RemoveManaCost => false,
+        })
 }
 
 fn spell_ability_targets_read_transition(
@@ -28264,7 +28379,30 @@ fn is_costed_tap_mana_selection(state: &GameState, selection: &ManaSourceSelecti
         })
 }
 
-/// Applies one exact Priority mana action on a clone, then follows only the
+/// CR 601.2g + CR 603.3: Start the cast's mana route in its prospective
+/// payment window so the reducer defers ordinary triggers until priority.
+fn exact_cast_payment_mana_successors(
+    mut state: GameState,
+    player: PlayerId,
+    selection: &ManaSourceSelection,
+) -> Vec<GameState> {
+    match &state.waiting_for {
+        WaitingFor::TargetSelection { pending_cast, .. } => {
+            if state.pending_cast.is_none() {
+                state.pending_cast = Some(pending_cast.clone());
+            }
+        }
+        WaitingFor::Priority { .. } => {}
+        _ => return exact_mana_ability_successors(state, player, selection),
+    }
+    state.waiting_for = WaitingFor::ManaPayment {
+        player,
+        convoke_mode: None,
+    };
+    exact_mana_ability_successors(state, player, selection)
+}
+
+/// Applies one exact mana action on a clone, then follows only the
 /// mana-ability prompts that have a finite engine-authored answer set.
 ///
 /// CR 605.3a + CR 605.3b: Mana abilities resolve inline. The witness therefore uses the
@@ -28296,9 +28434,8 @@ fn exact_mana_ability_successors(
     settle_exact_mana_ability_prompts(state, player, 3)
 }
 
-/// Continue a bounded mana-ability reducer walk. Any prompt outside this exact
-/// payment/color-choice subset fails closed: its choice could affect resources
-/// or legality in a way this castability witness does not model.
+/// Continue a bounded mana-ability reducer walk through payments, single-
+/// permanent sacrifices, and mana choices. Other prompts fail closed.
 fn settle_exact_mana_ability_prompts(
     state: GameState,
     player: PlayerId,
@@ -28311,6 +28448,10 @@ fn settle_exact_mana_ability_prompts(
     let actions = match &state.waiting_for {
         WaitingFor::Priority {
             player: waiting_player,
+        }
+        | WaitingFor::ManaPayment {
+            player: waiting_player,
+            ..
         } if *waiting_player == player => return vec![state],
         WaitingFor::PayManaAbilityMana {
             player: waiting_player,
@@ -28320,6 +28461,19 @@ fn settle_exact_mana_ability_prompts(
             .iter()
             .cloned()
             .map(|payment| GameAction::PayManaAbilityMana { payment })
+            .collect(),
+        // CR 601.2g + CR 605.3b: A mana ability can finish resolving in the
+        // spell's payment window once the reducer pays its sacrifice cost.
+        WaitingFor::PayCost {
+            player: waiting_player,
+            kind: PayCostKind::Sacrifice,
+            choices,
+            count: 1,
+            resume: CostResume::ManaAbility { .. },
+            ..
+        } if *waiting_player == player => choices
+            .iter()
+            .map(|&card| GameAction::SelectCards { cards: vec![card] })
             .collect(),
         WaitingFor::ChooseManaColor {
             player: waiting_player,
@@ -28344,6 +28498,21 @@ fn settle_exact_mana_ability_prompts(
                 .collect(),
             ManaChoicePrompt::AnyCombination { .. } => Vec::new(),
         },
+        // CR 601.2g + CR 106.4: The feasibility witness may choose to fund
+        // the payer's own pool when the mana ability offers that recipient.
+        WaitingFor::NamedChoice {
+            player: waiting_player,
+            options,
+            source: Some(source),
+            ..
+        } if *waiting_player == player && source.pending_mana_ability.is_some() => {
+            let choice = player.0.to_string();
+            options
+                .contains(&choice)
+                .then_some(GameAction::ChooseOption { choice })
+                .into_iter()
+                .collect()
+        }
         _ => Vec::new(),
     };
 
@@ -28401,7 +28570,7 @@ fn for_each_producer_filter_land_route(
     producer: &ManaSourceSelection,
     mut visit: impl FnMut(GameState) -> bool,
 ) -> bool {
-    for after_producer in exact_mana_ability_successors(state.clone(), player, producer) {
+    for after_producer in exact_cast_payment_mana_successors(state.clone(), player, producer) {
         for filter in route_filter_selections(&after_producer, player, producer) {
             for after_filter in
                 exact_mana_ability_successors(after_producer.clone(), player, &filter)
@@ -45107,7 +45276,8 @@ mod pt_exact_mana_tests {
             .events
             .iter()
             .all(|e| serde_json::to_value(e).unwrap()["data"]["kind"] != "BoundaryPresentation"));
-        let successors = super::exact_mana_ability_successors(original.clone(), P0, &selection);
+        let successors =
+            super::exact_cast_payment_mana_successors(original.clone(), P0, &selection);
         assert!(
             !successors.is_empty(),
             "the exact walk executed the printed mana cost"
@@ -45117,7 +45287,7 @@ mod pt_exact_mana_tests {
             assert_eq!(next.objects[&wall].toughness, Some(4));
             assert!(matches!(
                 next.waiting_for,
-                crate::types::game_state::WaitingFor::Priority { .. }
+                crate::types::game_state::WaitingFor::ManaPayment { player: P0, .. }
             ));
             assert_ne!(
                 next.objects[&wall].counters,
