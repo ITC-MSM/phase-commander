@@ -716,6 +716,10 @@ fn semantic_slots(state: &GameState) -> Vec<(PlayerId, InteractionSlotKind)> {
         // special action when their team has priority. The priority window is
         // parked on the team's representative, but every living member needs
         // their own interaction slot so each teammate can submit.
+        // CR 805.10b: the combined attack declaration is likewise
+        // team-owned — derive its slots from the shared decision-owner
+        // authority so the ally is not published `can_submit: false`
+        // while the reducer accepts their submission.
         _ => {
             if let WaitingFor::Priority { player } = &state.waiting_for {
                 if super::topology::side_takes_shared_turn(state, *player) {
@@ -724,6 +728,12 @@ fn semantic_slots(state: &GameState) -> Vec<(PlayerId, InteractionSlotKind)> {
                         .map(|member| (member, slot_kind))
                         .collect();
                 }
+            }
+            if matches!(&state.waiting_for, WaitingFor::DeclareAttackers { .. }) {
+                return turn_control::decision_owners(state)
+                    .into_iter()
+                    .map(|owner| (owner, slot_kind))
+                    .collect();
             }
             state
                 .waiting_for
@@ -6636,7 +6646,22 @@ fn project_action_payload(
         // Each mana action is labelled through the same authority that will
         // execute it: `mana_sources::produced_mana_for_action` pairs each with
         // its own reducer's resolver (issue #6944, City of Brass).
-        GameAction::TapLandForMana { .. } | GameAction::ActivateManaSource { .. } => {
+        GameAction::TapLandForMana { payment_mode, .. } => {
+            push_produced_mana_surfaces(surfaces, state, action);
+            // The mode surface exists only to tell a costed land's Auto and
+            // Manual siblings apart. A land tap with no mana in its cost, or one
+            // paid automatically because its cost is not generic only (a filter
+            // land, Arena of Glory), gets no Manual sibling, so its lone choice
+            // carries no mode — the same predicate that withholds that sibling.
+            if !super::casting::rules_out_manual_mana_payment(state, action) {
+                push_value_surface(
+                    surfaces,
+                    InteractionRoleCode::PaymentMode,
+                    cast_payment_mode_code(*payment_mode),
+                );
+            }
+        }
+        GameAction::ActivateManaSource { .. } => {
             push_produced_mana_surfaces(surfaces, state, action)
         }
         GameAction::PlayLand { .. }
@@ -7809,10 +7834,9 @@ fn actor_candidates(
     let manual_cast_candidates = candidates
         .iter()
         .filter_map(|candidate| {
-            // CR 605.3a: a mana ability with no mana in its cost has no payment to
-            // make by hand.
-            if super::casting::activates_mana_ability_without_mana_payment(state, &candidate.action)
-            {
+            // CR 605.3a: no Manual sibling for a mana ability with no mana in its
+            // cost, or for a land mana ability whose cost is not generic only.
+            if super::casting::rules_out_manual_mana_payment(state, &candidate.action) {
                 return None;
             }
             let mut manual = candidate.clone();
@@ -13726,6 +13750,82 @@ mod tests {
     ///
     /// REVERT-PROBE: key ⓒ's arm on `is_bounded()` instead of on the variant ⇒ ⓒ publishes a
     /// finite ceiling and FAILS.
+    /// CR 805.10b: on a shared attack declaration parked on the
+    /// representative, every living teammate gets a typed interaction slot
+    /// with the attack opportunity — while opponents get neither
+    /// `can_submit` nor an opportunity. Pre-fix the slots fell back to the
+    /// holder alone, so the ally was published `can_submit: false` even
+    /// though the reducer accepts their submission.
+    #[test]
+    fn shared_attack_declaration_slots_cover_the_whole_team() {
+        use crate::game::zones::create_object;
+        use crate::types::card_type::CoreType;
+        use crate::types::format::FormatConfig;
+        use crate::types::game_state::{GameState, WaitingFor};
+        use crate::types::identifiers::CardId;
+        use crate::types::phase::Phase;
+        use crate::types::player::PlayerId;
+        use crate::types::zones::Zone;
+
+        let rep = PlayerId(0);
+        let ally = PlayerId(1);
+        let foe = PlayerId(2);
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+        state.phase = Phase::DeclareAttackers;
+        state.active_player = rep;
+        let bear = create_object(
+            &mut state,
+            CardId(1),
+            rep,
+            "Grizzly Bears".to_string(),
+            Zone::Battlefield,
+        );
+        let obj = state.objects.get_mut(&bear).unwrap();
+        obj.card_types.core_types.push(CoreType::Creature);
+        obj.power = Some(2);
+        obj.toughness = Some(2);
+        obj.summoning_sick = false;
+        state.waiting_for = WaitingFor::DeclareAttackers {
+            player: rep,
+            valid_attacker_ids: vec![bear],
+            valid_attack_targets: vec![crate::game::combat::AttackTarget::Player(foe)],
+            valid_attack_targets_by_attacker: None,
+            attacker_constraints: Default::default(),
+        };
+        bind_interaction_authority(&mut state, InteractionSessionId("team-attack".into()))
+            .expect("a valid interaction authority binding");
+
+        for (name, viewer) in [("representative", rep), ("ally", ally)] {
+            let filtered = crate::game::visibility::filter_state_for_viewer(&state, viewer);
+            let view = derive_viewer_interaction(&state, &filtered, viewer);
+            assert!(
+                view.can_submit,
+                "teammate {name} must be able to submit the shared declaration"
+            );
+            assert!(
+                view.opportunities.iter().any(|opportunity| matches!(
+                    opportunity.response,
+                    InteractionOpportunityResponse::Schema {
+                        spec: InteractionResponseSpec::Relations { .. },
+                        ..
+                    }
+                )),
+                "teammate {name} must receive the attack opportunity"
+            );
+        }
+
+        let filtered = crate::game::visibility::filter_state_for_viewer(&state, foe);
+        let view = derive_viewer_interaction(&state, &filtered, foe);
+        assert!(
+            !view.can_submit,
+            "an opponent must not submit the team's declaration"
+        );
+        assert!(
+            view.opportunities.is_empty(),
+            "an opponent must receive no attack opportunity"
+        );
+    }
+
     #[test]
     fn the_picker_publishes_the_deliverable_capacity_and_never_the_measured_threshold() {
         use crate::analysis::decision_template::{RepetitionBound, ShortcutDecisionSchema};
@@ -14172,6 +14272,7 @@ mod continuity_tests {
             }),
             GameAction::TapLandForMana {
                 selection: selection(),
+                payment_mode: CastPaymentMode::Auto,
             },
             GameAction::ActivateManaSource {
                 selection: selection(),

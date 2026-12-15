@@ -5388,6 +5388,71 @@ describe("P2PHostAdapter — 3-4p multiplayer", () => {
     },
   );
 
+  it("keeps a Manual land tap's payment mode from the guest's submission to the host engine", async () => {
+    // An engine-offered Overflowing Basin tap ("{1}, {T}: Add {G}{U}."),
+    // stamped Manual the way the client stamps it.
+    const manualLandTap: GameAction = {
+      type: "TapLandForMana",
+      data: {
+        selection: {
+          source: { object_id: 9, incarnation: 0 },
+          ability_index: 0,
+          mana_type: "Green",
+          output: { type: "Concrete", data: "Green" },
+          atomic_combination: ["Green", "Blue"],
+          restrictions: [],
+          penalty: "None",
+          taps_for_mana: [],
+        },
+        payment_mode: { type: "Manual" },
+      },
+    };
+    const { adapter, emitConnection } = makeHost(2);
+    const conn = new FakeDataConnection();
+    const guest = new P2PGuestAdapter(
+      { player: { main_deck: [], sideboard: [] } },
+      createFakePeer().peer as unknown as Peer,
+      "host-peer",
+      conn as unknown as DataConnection,
+    );
+    const wire = await vi.importActual<typeof Protocol>("../../network/protocol");
+    try {
+      await adapter.initialize();
+      const seat = await joinGuest(emitConnection, { type: "guest_deck", deckData: { player: { main_deck: [], sideboard: [] } } });
+      await adapter.initializeGame();
+      await guest.initialize();
+      const setup = ((await seat.getSentMessages()) as P2PMessage[]).find((frame) => frame.type === "game_setup");
+      expect(setup).toBeDefined();
+      await conn.simulateData(setup);
+      await guest.initializeGame();
+
+      // The positive reach guard (PassPriority) and the Manual land tap take
+      // the same path: the guest's own submission, its sent frame re-encoded
+      // by the real wire codec, and the production host handler.
+      let after = 0;
+      for (const action of [{ type: "PassPriority" } as GameAction, manualLandTap]) {
+        mockSubmitAction.mockClear();
+        void guest.submitAction(action, 1).catch(() => undefined);
+        const requestId = await lastRequestId(conn, "action", after);
+        after = requestId;
+        const frame = ((await conn.getSentMessages()) as P2PMessage[]).find((sent) =>
+          sent.type === "action" && sent.requestId === requestId);
+        expect(frame).toMatchObject({ type: "action", action });
+        const bytes = await wire.encodeWireMessage(frame as P2PMessage);
+        // The real envelope (raw or gzipped by size), not the suite's sentinel codec.
+        expect(bytes[0]).not.toBe(0xff);
+        await seat.simulateData(bytes);
+
+        expect(mockSubmitAction).toHaveBeenCalledExactlyOnceWith(action, 1);
+      }
+      const delivered = mockSubmitAction.mock.calls[0][0] as GameAction;
+      expect(delivered.type === "TapLandForMana" && delivered.data.payment_mode).toEqual({ type: "Manual" });
+    } finally {
+      guest.dispose();
+      adapter.dispose();
+    }
+  });
+
   it("holds the seat on guest disconnect and NEVER auto-concedes on grace expiry", async () => {
     const { adapter, emitConnection } = makeHost(3, 5_000);
     await adapter.initialize();
@@ -13948,4 +14013,66 @@ it("reads but preserves projected finishes received in the guest's admitted setu
   } finally {
     guest.dispose();
   }
+});
+
+describe("browser-hosted 2HG AI teammate attack scheduling (CR 805.10b)", () => {
+  async function started2HGHostWithAiTeammate() {
+    const { adapter } = makeHost(4, 5_000, twoHeadedGiantConfig());
+    await adapter.initialize();
+    await adapter.applySeatMutation({
+      type: "SetKind",
+      data: {
+        seatIndex: 1,
+        kind: { type: "Ai", data: { difficulty: "Medium", deck: { type: "Random" } } },
+      },
+    } as never);
+    await adapter.initializeGame();
+    (mocks.getAiActionProposal as ReturnType<typeof vi.fn>).mockReset();
+    mocks.submitAiActionProposal.mockClear();
+    (mocks.getState as ReturnType<typeof vi.fn>).mockReset();
+    return adapter;
+  }
+
+  it("requests and applies the AI teammate's attack proposal on a prompt parked on human P0", async () => {
+    const adapter = await started2HGHostWithAiTeammate();
+    const attackParked = {
+      waiting_for: {
+        type: "DeclareAttackers",
+        data: { player: 0, valid_attacker_ids: [11] },
+      },
+      priority_player: 0,
+      derived: {
+        declare_attackers_decision_bindings: [
+          { semantic_owner: 0, authorized_actor: 0 },
+          { semantic_owner: 1, authorized_actor: 1 },
+        ],
+      },
+    };
+    let aiActed = false;
+    (mocks.getState as ReturnType<typeof vi.fn>).mockImplementation(async () =>
+      aiActed
+        ? { waiting_for: { type: "Priority", data: { player: 0 } }, priority_player: 0 }
+        : attackParked,
+    );
+    mockGetAiActionProposal.mockResolvedValueOnce({
+      token: "proposal-attack",
+      semanticOwner: 1,
+      actor: 1,
+      action: { type: "DeclareAttackers", data: { attacks: [[11, 2]], bands: [] } },
+    });
+    (mocks.submitAiActionProposal as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      aiActed = true;
+      return { status: "applied", result: { events: [], log_entries: [] } };
+    });
+
+    await adapter.submitAction({ type: "PassPriority" } as never, 0);
+
+    // Revert-probe target: without the attack-bindings branch the parked
+    // human idles the loop (actor resolves to seat 0, a human) and no
+    // proposal is requested → both assertions fail.
+    expect(mockGetAiActionProposal).toHaveBeenCalledWith("Medium", 1);
+    expect(mocks.submitAiActionProposal).toHaveBeenCalledWith(
+      expect.objectContaining({ token: "proposal-attack" }),
+    );
+  });
 });
