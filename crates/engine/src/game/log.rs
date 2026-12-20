@@ -1351,6 +1351,8 @@ fn format_segments_inner(
                 // CR 702.6a: Equip activation.
                 AbilityTag::Equip => " activates equip: ",
                 AbilityTag::Augment => " activates augment: ",
+                // CR 702.43a: Modular's tagged ability is triggered — it never emits a KeywordAbilityActivated event, so this arm is unreachable.
+                AbilityTag::Modular => " activates modular: ",
             };
             vec![
                 player_seg(state, *player_id),
@@ -1537,7 +1539,9 @@ fn format_segments_inner(
             vec![player_seg(state, *player_id), text(" draws a card")]
         }
 
-        GameEvent::CardsDrawn { player_id, count } => vec![
+        GameEvent::CardsDrawn {
+            player_id, count, ..
+        } => vec![
             player_seg(state, *player_id),
             text(" draws "),
             num(*count as i32),
