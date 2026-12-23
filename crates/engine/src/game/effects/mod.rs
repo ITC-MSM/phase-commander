@@ -52,7 +52,7 @@ use crate::types::ability::{
 use crate::types::ability::{AttackSubject, CombatHistoryScope};
 use crate::types::actions::GameAction;
 use crate::types::display_only::DisplayOnly;
-use crate::types::events::{ClashResult, GameEvent, ManaTapState, PlayerActionKind};
+use crate::types::events::{flip_result, ClashResult, GameEvent, ManaTapState, PlayerActionKind};
 use crate::types::format::ZoneScope;
 use crate::types::game_state::{
     AutoMayChoice, CastOfferKind, ClauseArrivalCounts, ClauseMinimumSnapshot,
@@ -31841,6 +31841,10 @@ fn reset_top_level_resolution_state(state: &mut GameState) {
     // hand-off (e.g. Avenging Angel's LTB self-return). Reset at every
     // fresh resolution so that can never happen.
     state.last_parent_target_missing_reason = None;
+    // CR 701.23a + CR 608.2c: Defense in depth — `resolve_chain_body` takes the
+    // searched player right after its search dispatch; a new top-level
+    // resolution never inherits a prior search's player.
+    state.last_searched_zone_owner = None;
     // CR 701.20e: A new top-level resolution ends any prior private "look at"
     // peek window — the looked-at card from an unrelated resolution must not
     // stay visible. Cleared here (depth 0 only) so a resumed optional-reveal
@@ -32620,6 +32624,116 @@ pub(crate) fn bind_inherited_search_delivery(
         .expect("validated shuffle")
         .set_unpinned_targets(vec![player]);
     true
+}
+
+/// CR 701.23a + CR 608.2c + CR 701.24a: In the continuation of a search whose
+/// searched player is object-relative ("search its owner's / its controller's
+/// graveyard, hand, and library"), "that player" names the player whose zones
+/// the search examined — the value search preparation resolved, not a
+/// re-reading of the found cards (which replace the object binding) or of the
+/// parent object. Binds every Shuffle/Draw "that player" reader of the same
+/// relation in the search's own instruction run
+/// ([`continues_searched_player_run`]) to that player. Sibling of [`bind_inherited_search_delivery`],
+/// which binds the *searcher* for the bare-`ParentTargetController` shape.
+/// Binds a synchronously completed search's tail; a paused search's tail is
+/// bound at its handoff by [`latch_searched_player_readers`].
+#[inline(never)]
+fn bind_searched_player_anaphors(
+    search: &ResolvedAbility,
+    continuation: &ResolvedAbility,
+    searched_zone_owner: PlayerId,
+) -> Option<Box<ResolvedAbility>> {
+    let Effect::SearchLibrary {
+        target_player: Some(TargetFilter::Typed(player)),
+        ..
+    } = &search.effect
+    else {
+        return None;
+    };
+    let anaphor = match &player.controller {
+        Some(ControllerRef::ParentTargetOwner) => TargetFilter::ParentTargetOwner,
+        Some(ControllerRef::ParentTargetController) => TargetFilter::ParentTargetController,
+        // Only an object-relative searched player has a "that player"
+        // antecedent here; any other searched player binds nothing.
+        _ => return None,
+    };
+    names_searched_player_anaphor(continuation, &anaphor).then(|| {
+        rebound_ability(continuation, |owned| {
+            bind_searched_player_anaphor(owned, &anaphor, searched_zone_owner);
+        })
+    })
+}
+
+/// CR 608.2c + CR 701.23a: Whether `effect` continues the search's own
+/// instruction run, inside which "that player" still names the player whose
+/// zones the search examined: a move of the found cards ("exile them", "put
+/// it into their hand") or a Shuffle/Draw reader. Any other instruction ends
+/// the run: a nested search binds its own continuation, and a move of another
+/// object establishes its own referent, so a later "its owner's library"
+/// (Green Sun's Zenith's "Shuffle ~ into its owner's library") keeps reading
+/// that object (CR 400.3 + CR 608.2h).
+fn continues_searched_player_run(effect: &Effect) -> bool {
+    match effect {
+        Effect::Shuffle { .. } | Effect::Draw { .. } => true,
+        Effect::ChangeZone { target, .. } => {
+            matches!(target, TargetFilter::Any | TargetFilter::ParentTarget)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `node` or a descendant in the search's instruction run reads
+/// `anaphor` as the player of a [`bind_searched_player_anaphors`] /
+/// [`latch_searched_player_readers`] reader.
+fn names_searched_player_anaphor(node: &ResolvedAbility, anaphor: &TargetFilter) -> bool {
+    if !continues_searched_player_run(&node.effect) {
+        return false;
+    }
+    if let Effect::Shuffle { target } | Effect::Draw { target, .. } = &node.effect {
+        if target == anaphor {
+            return true;
+        }
+    }
+    node.child_links()
+        .any(|(_, child)| names_searched_player_anaphor(child, anaphor))
+}
+
+/// Rewrite each [`bind_searched_player_anaphors`] /
+/// [`latch_searched_player_readers`] reader under `node`, in the search's
+/// instruction run, to the searched player `id`.
+fn bind_searched_player_anaphor(node: &mut ResolvedAbility, anaphor: &TargetFilter, id: PlayerId) {
+    if !continues_searched_player_run(&node.effect) {
+        return;
+    }
+    if let Effect::Shuffle { target } | Effect::Draw { target, .. } = &mut node.effect {
+        if *target == *anaphor {
+            *target = TargetFilter::SpecificPlayer { id };
+        }
+    }
+    for (_, child) in node.child_links_mut() {
+        bind_searched_player_anaphor(child, anaphor, id);
+    }
+}
+
+/// CR 608.2c + CR 701.23a + CR 701.24a: At a paused search's handoff the
+/// selection replaces the continuation's object binding, so a "that player"
+/// reader that still reads the parent object's owner or controller would lose
+/// its antecedent. Every such reader in the search's own instruction run
+/// ([`continues_searched_player_run`]) names the player whose zones the search
+/// examined; bind it to `searched_zone_owner`, the value search preparation
+/// resolved and the persisted decision control carries. Readers already bound,
+/// and readers after an instruction that ends the run (a nested search, a move
+/// of another object), are left alone.
+pub(crate) fn latch_searched_player_readers(
+    continuation: &mut ResolvedAbility,
+    searched_zone_owner: PlayerId,
+) {
+    for anaphor in [
+        TargetFilter::ParentTargetOwner,
+        TargetFilter::ParentTargetController,
+    ] {
+        bind_searched_player_anaphor(continuation, &anaphor, searched_zone_owner);
+    }
 }
 
 fn synchronous_search_delivery_player(
@@ -34990,6 +35104,7 @@ fn resolve_chain_body(
     let mut battlefield_arrivals = None;
     let mut parked_zone_group = None;
     let mut synchronous_searcher = None;
+    let mut searched_zone_owner = None;
     let mut damage_delivery_owner = None;
     let mut damage_records = None;
     let mut joined_damage_tail = None;
@@ -35595,10 +35710,22 @@ fn resolve_chain_body(
                             resolve_step(state)
                         };
                     state.current_step_targets_hydrated_from_event_context = prev_hydrated;
+                    let handed_searched_owner = state.last_searched_zone_owner.take();
                     match resolved {
                         Ok(step) => {
                             progress = step.progress;
                             tail_ownership = step.tail;
+                            // CR 701.23a + CR 608.2c: a search that completed synchronously (no
+                            // candidates) hands its searched player to its tail here; a paused
+                            // search's tail is bound at its handoff from the persisted decision
+                            // control.
+                            if matches!(tail_ownership, TailOwnership::Caller)
+                                && iterations == 1
+                                && !head_was_swapped
+                                && !progress.is_pending()
+                            {
+                                searched_zone_owner = handed_searched_owner;
+                            }
                             if iterations == 1 {
                                 if ability.repeat_for.is_none()
                                     && ability.repeat_until.is_none()
@@ -36759,6 +36886,9 @@ fn resolve_chain_body(
             bind_inherited_search_delivery(&mut delivery, searcher, &[]).then_some(delivery)
         });
         let sub = rebound_search_delivery.as_ref().unwrap_or(sub);
+        let rebound_searched_player = searched_zone_owner
+            .and_then(|owner| bind_searched_player_anaphors(ability, sub, owner));
+        let sub = rebound_searched_player.as_ref().unwrap_or(sub);
         let rebound_hand_consumer =
             rebind_revealed_hand_consumer(ability, sub, &events[events_before..]);
         let sub = rebound_hand_consumer.as_ref().unwrap_or(sub);
@@ -41820,7 +41950,15 @@ fn event_outcome_was_won_by_controller(event: &GameEvent, controller: PlayerId) 
             result.for_player(*clash_controller, *opponent, controller)
                 == Some(crate::types::events::ClashResult::Won)
         }
-        GameEvent::CoinFlipped { player_id, won } => *player_id == controller && *won,
+        // CR 705.2 + CR 705.3: heads alone is not a win; an indicated result can be.
+        GameEvent::CoinFlipped {
+            player_id,
+            won,
+            reading,
+        } => {
+            *player_id == controller
+                && flip_result(*won, *reading) == Some(crate::types::ability::CoinFlipResult::Won)
+        }
         _ => false,
     }
 }
@@ -53291,6 +53429,7 @@ mod tests {
             count: 1,
             actor: PlayerId(0),
             instruction_lead: None,
+            battlefield_incarnation: Default::default(),
         });
         let mut ability = ResolvedAbility::new(
             Effect::MoveCounters {
@@ -60664,6 +60803,7 @@ mod tests {
             counter_type: CounterType::Generic("study".to_string()),
             count: 2,
             instruction_lead: None,
+            battlefield_incarnation: Default::default(),
         }];
 
         // The suppression case: mandatory, no record, no witness event.
@@ -68595,6 +68735,7 @@ mod tests {
                 Effect::FlipCoins {
                     flips: CoinFlipRun::Exactly {
                         count: QuantityExpr::Fixed { value: 2 },
+                        call: Default::default(),
                     },
                     win_effect: Some(payload()),
                     lose_effect: None,
@@ -68606,6 +68747,7 @@ mod tests {
                 Effect::FlipCoins {
                     flips: CoinFlipRun::Exactly {
                         count: QuantityExpr::Fixed { value: 2 },
+                        call: Default::default(),
                     },
                     win_effect: None,
                     lose_effect: Some(payload()),
@@ -73202,6 +73344,35 @@ mod tests {
         state.current_trigger_event = None;
         ability.context.optional_effect_performed = true;
         assert!(evaluate_condition(&cond, &state, &ability));
+    }
+
+    /// CR 705.2 + CR 705.3: “If you won” does not accept heads alone, but
+    /// does accept an indicated win on the controller's uncalled flip.
+    #[test]
+    fn event_outcome_won_reads_the_coin_result_not_its_face() {
+        use crate::types::ability::{CoinFace, CoinFlipResult};
+        use crate::types::events::CoinFlipReading;
+
+        let mut state = GameState::new_two_player(42);
+        let ability = ResolvedAbility::new(Effect::NoOp, vec![], ObjectId(1), PlayerId(0));
+        for (flipper, result, expected) in [
+            (PlayerId(0), None, false),
+            (PlayerId(0), Some(CoinFlipResult::Won), true),
+            (PlayerId(1), Some(CoinFlipResult::Won), false),
+        ] {
+            state.current_trigger_event = Some(GameEvent::CoinFlipped {
+                player_id: flipper,
+                won: true,
+                reading: Some(CoinFlipReading::FaceOnly {
+                    face: CoinFace::Heads,
+                    result,
+                }),
+            });
+            assert_eq!(
+                evaluate_condition(&AbilityCondition::EventOutcomeWon, &state, &ability),
+                expected,
+            );
+        }
     }
 
     /// CR 701.30b: "Choose an opponent. You and that opponent each clash." — a CHOICE,
@@ -83234,6 +83405,306 @@ mod tests {
             &damage_all().sub_ability(rider(TargetFilter::Any))
         ));
     }
+
+    /// A search whose searched player is `Typed { type_filters: [], controller }`,
+    /// as the parser lowers "search its owner's / its controller's …" (and,
+    /// with other controller-refs, the declared-player searches).
+    fn searched_player_search(controller: Option<ControllerRef>) -> ResolvedAbility {
+        let player = TypedFilter {
+            controller,
+            ..TypedFilter::default()
+        };
+        ResolvedAbility::new(
+            Effect::SearchLibrary {
+                source_zones: vec![Zone::Graveyard, Zone::Hand, Zone::Library],
+                filter: TargetFilter::Typed(
+                    TypedFilter::default().properties(vec![FilterProp::SameNameAsParentTarget]),
+                ),
+                count: QuantityExpr::Fixed { value: 1 },
+                reveal: false,
+                target_player: Some(TargetFilter::Typed(player)),
+                selection_constraint: SearchSelectionConstraint::None,
+                split: None,
+            },
+            vec![],
+            ObjectId(1),
+            PlayerId(0),
+        )
+    }
+
+    /// A plain move of `target` to `destination`, into its owner's library
+    /// when `owner_library`.
+    fn move_of(target: TargetFilter, destination: Zone, owner_library: bool) -> Effect {
+        Effect::ChangeZone {
+            actor: LibraryInstructionActor::Controller,
+            library_shuffle: Default::default(),
+            origin: None,
+            destination,
+            target,
+            owner_library,
+            enter_transformed: false,
+            enters_under: None,
+            enter_tapped: Default::default(),
+            enters_attacking: false,
+            up_to: false,
+            enter_with_counters: vec![],
+            conditional_enter_with_counters: vec![],
+            face_down_profile: None,
+            enters_modified_if: None,
+        }
+    }
+
+    /// The search's "exile them" delivery, followed by `tail` as its
+    /// sub-ability chain.
+    fn searched_player_continuation(tail: Vec<Effect>) -> ResolvedAbility {
+        let exile = move_of(TargetFilter::Any, Zone::Exile, false);
+        std::iter::once(exile)
+            .chain(tail)
+            .rev()
+            .fold(None, |sub: Option<ResolvedAbility>, effect| {
+                let node = ResolvedAbility::new(effect, vec![], ObjectId(1), PlayerId(0));
+                Some(match sub {
+                    Some(sub) => node.sub_ability(sub),
+                    None => node,
+                })
+            })
+            .expect("the delivery heads the chain")
+    }
+
+    fn shuffle_of(target: TargetFilter) -> Effect {
+        Effect::Shuffle { target }
+    }
+
+    fn draw_of(target: TargetFilter) -> Effect {
+        Effect::Draw {
+            count: QuantityExpr::Fixed { value: 1 },
+            target,
+        }
+    }
+
+    /// The player readers of the chain's sub-ability spine, in order.
+    fn sub_chain_readers(node: &ResolvedAbility) -> Vec<TargetFilter> {
+        std::iter::successors(Some(node), |node| node.sub_ability.as_deref())
+            .filter_map(|node| match &node.effect {
+                Effect::Shuffle { target } | Effect::Draw { target, .. } => Some(target.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// CR 701.23a + CR 608.2c: the owner-axis search binds its own relation's
+    /// Shuffle and Draw readers; another relation and a plain `Controller`
+    /// reader stay as written.
+    #[test]
+    fn bind_searched_player_anaphors_binds_the_owner_relation_readers() {
+        let search = searched_player_search(Some(ControllerRef::ParentTargetOwner));
+        let continuation = searched_player_continuation(vec![
+            shuffle_of(TargetFilter::ParentTargetOwner),
+            shuffle_of(TargetFilter::ParentTargetController),
+            draw_of(TargetFilter::ParentTargetOwner),
+            draw_of(TargetFilter::Controller),
+        ]);
+        let bound = bind_searched_player_anaphors(&search, &continuation, PlayerId(2))
+            .expect("owner-relation readers are bound");
+        assert_eq!(
+            sub_chain_readers(&bound),
+            vec![
+                TargetFilter::SpecificPlayer { id: PlayerId(2) },
+                TargetFilter::ParentTargetController,
+                TargetFilter::SpecificPlayer { id: PlayerId(2) },
+                TargetFilter::Controller,
+            ]
+        );
+    }
+
+    /// CR 701.23a + CR 608.2c: the controller-axis search ("search its
+    /// controller's …") binds only its own relation's readers, including one
+    /// in an else branch.
+    #[test]
+    fn bind_searched_player_anaphors_binds_the_controller_relation_readers() {
+        let search = searched_player_search(Some(ControllerRef::ParentTargetController));
+        let mut continuation = searched_player_continuation(vec![
+            shuffle_of(TargetFilter::ParentTargetController),
+            shuffle_of(TargetFilter::ParentTargetOwner),
+            draw_of(TargetFilter::ParentTargetController),
+        ]);
+        continuation.else_ability = Some(Box::new(ResolvedAbility::new(
+            shuffle_of(TargetFilter::ParentTargetController),
+            vec![],
+            ObjectId(1),
+            PlayerId(0),
+        )));
+        let bound = bind_searched_player_anaphors(&search, &continuation, PlayerId(3))
+            .expect("controller-relation readers are bound");
+        assert_eq!(
+            sub_chain_readers(&bound),
+            vec![
+                TargetFilter::SpecificPlayer { id: PlayerId(3) },
+                TargetFilter::ParentTargetOwner,
+                TargetFilter::SpecificPlayer { id: PlayerId(3) },
+            ]
+        );
+        assert_eq!(
+            bound.else_ability.as_deref().map(|node| &node.effect),
+            Some(&shuffle_of(TargetFilter::SpecificPlayer {
+                id: PlayerId(3)
+            }))
+        );
+    }
+
+    /// Searches whose searched player is not object-relative bind nothing:
+    /// no searched player, a bare `ParentTargetController` (Assassin's Trophy),
+    /// Lost Legacy's `Typed { controller: None }` and Bribery / Unmoored Ego /
+    /// Necromentia's `Typed { controller: Some(Opponent) }` (fixture records
+    /// `lost legacy`, `bribery`, `unmoored ego`, `necromentia`). Each tail
+    /// carries both relations' shuffles, so a binder that ignored the
+    /// controller-ref would visibly rewrite one.
+    #[test]
+    fn bind_searched_player_anaphors_ignores_searches_without_an_object_relative_player() {
+        let continuation = searched_player_continuation(vec![
+            shuffle_of(TargetFilter::ParentTargetOwner),
+            shuffle_of(TargetFilter::ParentTargetController),
+        ]);
+        let mut unscoped = searched_player_search(None);
+        if let Effect::SearchLibrary { target_player, .. } = &mut unscoped.effect {
+            *target_player = None;
+        }
+        let mut bare_controller = searched_player_search(None);
+        if let Effect::SearchLibrary { target_player, .. } = &mut bare_controller.effect {
+            *target_player = Some(TargetFilter::ParentTargetController);
+        }
+        let lost_legacy = searched_player_search(None);
+        let bribery = searched_player_search(Some(ControllerRef::Opponent));
+        for search in [&unscoped, &bare_controller, &lost_legacy, &bribery] {
+            assert!(
+                bind_searched_player_anaphors(search, &continuation, PlayerId(2)).is_none(),
+                "{:?} must bind nothing",
+                search.effect
+            );
+        }
+        // Positive guard: the same continuation binds under an owner-axis search.
+        let owner_axis = searched_player_search(Some(ControllerRef::ParentTargetOwner));
+        assert!(bind_searched_player_anaphors(&owner_axis, &continuation, PlayerId(2)).is_some());
+    }
+
+    /// CR 608.2c: a nested search owns its own continuation, so readers below
+    /// it keep their relation while readers above it are bound.
+    #[test]
+    fn bind_searched_player_anaphors_stops_at_a_nested_search() {
+        let search = searched_player_search(Some(ControllerRef::ParentTargetOwner));
+        let nested = searched_player_search(Some(ControllerRef::ParentTargetOwner)).sub_ability(
+            ResolvedAbility::new(
+                shuffle_of(TargetFilter::ParentTargetOwner),
+                vec![],
+                ObjectId(1),
+                PlayerId(0),
+            ),
+        );
+        let mut continuation =
+            searched_player_continuation(vec![shuffle_of(TargetFilter::ParentTargetOwner)]);
+        continuation
+            .sub_ability
+            .as_deref_mut()
+            .expect("shuffle follows the delivery")
+            .sub_ability = Some(Box::new(nested));
+        let bound = bind_searched_player_anaphors(&search, &continuation, PlayerId(2))
+            .expect("the reader above the nested search is bound");
+        let shuffle = bound.sub_ability.as_deref().expect("shuffle");
+        assert_eq!(
+            shuffle.effect,
+            shuffle_of(TargetFilter::SpecificPlayer { id: PlayerId(2) })
+        );
+        let nested = shuffle.sub_ability.as_deref().expect("nested search");
+        assert!(matches!(nested.effect, Effect::SearchLibrary { .. }));
+        assert_eq!(
+            nested.sub_ability.as_deref().map(|node| &node.effect),
+            Some(&shuffle_of(TargetFilter::ParentTargetOwner))
+        );
+    }
+
+    /// CR 608.2c + CR 701.23a + CR 701.24a: at a paused search's handoff every
+    /// unbound owner- or controller-relative Shuffle/Draw reader names the
+    /// searched player; other readers, readers already bound, and readers
+    /// below a nested search stay as written.
+    #[test]
+    fn latch_searched_player_readers_binds_both_relations_and_stops_at_a_nested_search() {
+        let nested_search = searched_player_search(Some(ControllerRef::ParentTargetOwner)).effect;
+        let mut continuation = searched_player_continuation(vec![
+            shuffle_of(TargetFilter::ParentTargetOwner),
+            draw_of(TargetFilter::ParentTargetController),
+            shuffle_of(TargetFilter::Controller),
+            draw_of(TargetFilter::SpecificPlayer { id: PlayerId(3) }),
+            nested_search,
+            shuffle_of(TargetFilter::ParentTargetOwner),
+        ]);
+        latch_searched_player_readers(&mut continuation, PlayerId(2));
+        assert_eq!(
+            sub_chain_readers(&continuation),
+            vec![
+                TargetFilter::SpecificPlayer { id: PlayerId(2) },
+                TargetFilter::SpecificPlayer { id: PlayerId(2) },
+                TargetFilter::Controller,
+                TargetFilter::SpecificPlayer { id: PlayerId(3) },
+                TargetFilter::ParentTargetOwner,
+            ]
+        );
+    }
+
+    /// CR 608.2c + CR 400.3: This synthetic chain checks reader binding on
+    /// both sides of a change in referent. No printed card has the combined
+    /// sequence. Its closest printed examples are 70,000 Light-Years from
+    /// Home's "reveal it, put it into their hand, then shuffle" and Green
+    /// Sun's Zenith's "Shuffle Green Sun's Zenith into its owner's library."
+    /// The hand move stays in the search's run. The source move ends it.
+    /// The final draw checks that the boundary also protects Draw readers.
+    #[test]
+    fn searched_player_readers_end_at_a_later_instructions_referent() {
+        let chain = |reader: TargetFilter, later: TargetFilter| {
+            searched_player_continuation(vec![
+                move_of(TargetFilter::ParentTarget, Zone::Hand, false),
+                shuffle_of(reader),
+                move_of(TargetFilter::SelfRef, Zone::Library, true),
+                shuffle_of(later),
+                draw_of(TargetFilter::ParentTargetController),
+            ])
+        };
+        let owner_axis = || {
+            chain(
+                TargetFilter::ParentTargetOwner,
+                TargetFilter::ParentTargetOwner,
+            )
+        };
+        let bound_then_unbound = vec![
+            TargetFilter::SpecificPlayer { id: PlayerId(2) },
+            TargetFilter::ParentTargetOwner,
+            TargetFilter::ParentTargetController,
+        ];
+
+        let mut latched = owner_axis();
+        latch_searched_player_readers(&mut latched, PlayerId(2));
+        assert_eq!(sub_chain_readers(&latched), bound_then_unbound);
+
+        let search = searched_player_search(Some(ControllerRef::ParentTargetOwner));
+        let bound = bind_searched_player_anaphors(&search, &owner_axis(), PlayerId(2))
+            .expect("the in-run reader is bound");
+        assert_eq!(sub_chain_readers(&bound), bound_then_unbound);
+
+        let search = searched_player_search(Some(ControllerRef::ParentTargetController));
+        let controller_axis = chain(
+            TargetFilter::ParentTargetController,
+            TargetFilter::ParentTargetController,
+        );
+        let bound = bind_searched_player_anaphors(&search, &controller_axis, PlayerId(3))
+            .expect("the in-run reader is bound");
+        assert_eq!(
+            sub_chain_readers(&bound),
+            vec![
+                TargetFilter::SpecificPlayer { id: PlayerId(3) },
+                TargetFilter::ParentTargetController,
+                TargetFilter::ParentTargetController,
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -89099,6 +89570,7 @@ mod saturating_amount_tests {
             counter_type: CounterType::Generic("charge".to_string()),
             count,
             instruction_lead: None,
+            battlefield_incarnation: Default::default(),
         }
     }
 

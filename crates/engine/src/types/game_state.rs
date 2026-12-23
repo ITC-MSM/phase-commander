@@ -26,17 +26,18 @@ use super::ability::{
     AdditionalCostInstance, AdditionalCostInstanceKey, AdditionalCostInstancePayment,
     AdditionalCostOrigin, AttackSubject, BeholdCostAction, CastTimingPermission, CastVariantPaid,
     CastingPermission, CategoryChooserScope, ChoiceType, ChoiceValue, ChooseFromZoneConstraint,
-    ChosenAttribute, CoinFlipResult, CommittedDamageRecipient, ContinuousModification,
-    ControlWindow, CopiableValues, CopyChooseScope, CopyScale, CopyTargetPurpose,
-    CostPaidObjectSnapshot, CounterCostSelection, DamageContextSnapshot, DamageInstructionResult,
-    DelayedTriggerCondition, DelayedTriggerKind, DigRestOrder, DigRestRemainder, DigRestSplitScope,
-    Duration, EffectKind, EntryAttackDestination, FaceDownProfile, GameRestriction, KeywordAction,
-    KickerVariant, LibraryPosition, ModalChoice, PermanentEntryMode, PileSource, QuantityExpr,
-    ReplacementDefinition, ResolvedAbility, ReturnResultId, SearchDestinationSplit,
-    SearchOrderingHint, SearchSelectionConstraint, StackAbilityKind, StaticCondition,
-    TapCreaturesSelectionMode, TapStateChange, TargetFilter, TargetRef, ThisWayCause,
-    TriggerBaseSetInstanceRef, TriggerCondition, TriggerDefinition, TriggerDefinitionOccurrenceRef,
-    TriggerDefinitionRef, TriggerEntry, TriggerGrantProducerKey, TriggerProducerOrigin,
+    ChosenAttribute, CoinFlipCall, CoinFlipResult, CommittedDamageRecipient,
+    ContinuousModification, ControlWindow, CopiableValues, CopyChooseScope, CopyScale,
+    CopyTargetPurpose, CostPaidObjectSnapshot, CounterCostSelection, DamageContextSnapshot,
+    DamageInstructionResult, DelayedTriggerCondition, DelayedTriggerKind, DigRestOrder,
+    DigRestRemainder, DigRestSplitScope, Duration, EffectKind, EntryAttackDestination,
+    FaceDownProfile, GameRestriction, KeywordAction, KickerVariant, LibraryPosition, ModalChoice,
+    PermanentEntryMode, PileSource, QuantityExpr, ReplacementDefinition, ResolvedAbility,
+    ReturnResultId, SearchDestinationSplit, SearchOrderingHint, SearchSelectionConstraint,
+    StackAbilityKind, StaticCondition, TapCreaturesSelectionMode, TapStateChange, TargetFilter,
+    TargetRef, ThisWayCause, TriggerBaseSetInstanceRef, TriggerCondition, TriggerDefinition,
+    TriggerDefinitionOccurrenceRef, TriggerDefinitionRef, TriggerEntry, TriggerGrantProducerKey,
+    TriggerProducerOrigin,
 };
 use super::actions::{DebugCardCreationKind, GameAction, ResolveAllScope};
 use super::attribution::ObjectAttribution;
@@ -30567,6 +30568,9 @@ pub enum WaitingFor {
         player: PlayerId,
         results: Vec<bool>,
         keep_count: usize,
+        /// Absent on a legacy paused run; preserve its original interpretation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<CoinFlipCall>,
     },
     /// CR 706.6 + CR 614.1a: A die-roll replacement ("instead roll that many dice
     /// plus one and ignore the lowest roll" — Barbarian Class, Pixie Guide,
@@ -40371,6 +40375,16 @@ declare_game_state! {
     /// `last_reveal_choice_found_nothing` — per the PR #5834/#5836 review.)
     #[serde(skip)]
     pub last_parent_target_missing_reason: Option<crate::types::ability::ParentTargetMissingReason>,
+
+    /// CR 701.23a + CR 608.2c: The player whose zones the search instruction
+    /// just resolved examined, from `search_library::prepare_effective_search`.
+    /// Written by `search_library::resolve`, taken by `effects::resolve_chain_body`
+    /// right after that dispatch to bind a synchronously completed search's
+    /// "that player" readers (a paused search binds from
+    /// `active_search_decision_controls` at its handoff).
+    /// Transient resolution bookkeeping — not serialized.
+    #[serde(skip)]
+    pub(crate) last_searched_zone_owner: Option<PlayerId>,
 
     /// CR 701.20e: Cards the controller is privately "looking at" during the
     /// current resolution — the looker-scoped peek window of a bare
@@ -51986,6 +52000,7 @@ impl GameState {
             scoped_reveal_sets: HashMap::new(),
             tracked_set_publication_generation: 0,
             last_parent_target_missing_reason: None,
+            last_searched_zone_owner: None,
             private_look_ids: Vec::new(),
             private_look_player: None,
             private_library_piles: None,
@@ -56734,6 +56749,7 @@ impl GameState {
             last_revealed_ids: _,
             revealed_publications: _,
             last_parent_target_missing_reason: _,
+            last_searched_zone_owner: _,
             private_look_ids: _,
             private_look_player: _,
             last_zone_changed_ids: _,
@@ -58188,6 +58204,7 @@ fn _gamestate_partition_is_total(s: &GameState) {
         last_revealed_ids: _,
         revealed_publications: _,
         last_parent_target_missing_reason: _,
+        last_searched_zone_owner: _,
         private_look_ids: _,
         private_look_player: _,
         private_library_piles: _,
